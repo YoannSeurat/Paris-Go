@@ -23,6 +23,20 @@ Auteur : Youssef Ait El Mahjoub
   -> Format pour les arrêtes :
     E num_sommet1 num_sommet2 temps_en_secondes 
 - "pospoint.txt" : contient les positions des stations, pour l'affichage dans le plan parisien.
+
+### Exécution (Version 1)
+
+Backend (FastAPI) :
+- `cd Version1\backend`
+- `python -m venv .venv`
+- `.\.venv\Scripts\Activate.ps1`
+- `pip install -r requirements.txt`
+- `uvicorn app.main:app --reload`
+
+Frontend (React + Vite) :
+- `cd Version1\frontend`
+- `npm install`
+- `npm run dev`
 <br/>
 
 ----------------------------------------
