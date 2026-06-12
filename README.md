@@ -1,9 +1,19 @@
-Solution Factory Project   : Efrei
-<br/>
+# Paris'Go
+
+Solution Factory Project - EFREI
+
 Projet filière IT :  Métro, Efrei, Dodo
-<br/>
-Auteur : Youssef Ait El Mahjoub
-<br/>
+
+Auteur original : Youssef Ait El Mahjoub
+
+#### Groupe
+- Yoann SEURAT
+- Mathieu MENDOUGA NDZAMBANA
+- Mélia TANGUY
+- Leyan VERY
+- Daïf MOINDJIE
+
+---
 
 ------------------------------------------
 
