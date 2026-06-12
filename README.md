@@ -6,14 +6,12 @@ Projet filière IT :  Métro, Efrei, Dodo
 
 Auteur original : Youssef Ait El Mahjoub
 
-#### Groupe
+### Groupe
 - Yoann SEURAT
 - Mathieu MENDOUGA NDZAMBANA
 - Mélia TANGUY
 - Leyan VERY
 - Daïf MOINDJIE
-
----
 
 ------------------------------------------
 
