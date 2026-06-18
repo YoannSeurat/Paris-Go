@@ -5,41 +5,172 @@ import io
 import os
 import json
 import time
+import matplotlib.pyplot as plt
 from datetime import datetime
+from graph_builder import (
+    build_networkx_graph,
+    shortest_path_by_name,
+    format_path,
+    update_edge_weight,
+    reset_all_weights,
+    find_nodes_by_station_name,
+)
+
+
 
 # --- CONFIGURATION ---
-# URL du GTFS Statique IDFM (Mise à jour hebdo)
-# Source: https://data.iledefrance-mobilites.fr/explore/dataset/offre-horaires-tc-gtfs-idfm/information/
 GTFS_URL = "https://eu.ftp.opendatasoft.com/stif/GTFS/IDFM-gtfs.zip"
-
-# URL de l'API Temps Réel (Point d'Accès National)
-# Documentation: https://doc.transport.data.gouv.fr/
 API_BASE_URL = "https://transport.data.gouv.fr/api/stop_points"
 
 with open(os.path.dirname(os.path.abspath(__file__)) + "\\api.env", "r") as f:
     API_KEY = f.readline()
 
-# ID de station pour le test (Ex: Châtelet - Les Halles)
 TEST_STOP_ID = "STIF:StopPoint:Q:463079:"
 
-# --- CACHE CONFIGURATION ---
-# Dossier de cache relatif au script (remontée d'un niveau puis /data)
-CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data')
+CACHE_DIR      = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data')
 CACHE_META_FILE = os.path.join(CACHE_DIR, 'gtfs_meta.json')
-FILES_TO_LOAD = ['stops.txt', 'routes.txt', 'trips.txt', 'stop_times.txt', 'transfers.txt']
+FILES_TO_LOAD  = ['stops.txt', 'routes.txt', 'trips.txt', 'stop_times.txt', 'transfers.txt']
 
+
+# ---------------------------------------------------------------------------
+# Cache GTFS
+# ---------------------------------------------------------------------------
+
+def display_network(graph):
+
+                pos = {}
+
+                for node, data in graph.nodes(data=True):
+
+                    lat = data.get("lat")
+                    lon = data.get("lon")
+
+                    if lat is not None and lon is not None:
+                        pos[node] = (lon, lat)
+
+                plt.figure(figsize=(15, 15))
+
+                nx.draw_networkx_edges(
+                    graph,
+                    pos,
+                    alpha=0.3,
+                    width=0.5
+                )
+
+                plt.axis("equal")
+                plt.show()
+
+def display_route(graph, path, duration):
+
+    print("\n===== ITINÉRAIRE =====\n")
+
+    print(
+        f"Durée totale : {duration//60} min "
+        f"{duration%60} s\n"
+    )
+
+    current_line = None
+
+    for node in path:
+
+        data = graph.nodes[node]
+
+        station = data["name"]
+        line = data["line"]
+
+        if line != current_line:
+
+            print(
+                f"\n--- Ligne {line} ---"
+            )
+
+            current_line = line
+
+        print(
+            f"   {station}"
+        )
 
 def ensure_cache_dir():
-    """Crée le dossier de cache s'il n'existe pas."""
     os.makedirs(CACHE_DIR, exist_ok=True)
 
+import networkx as nx
+
+def shortest_route(graph, start_node, end_node):
+
+    path = nx.shortest_path(
+        graph,
+        source=start_node,
+        target=end_node,
+        weight="weight"
+    )
+
+    duration = nx.shortest_path_length(
+        graph,
+        source=start_node,
+        target=end_node,
+        weight="weight"
+    )
+
+    return path, duration
+
+def find_station_nodes(graph, station_name):
+
+    return [
+        node
+        for node, data in graph.nodes(data=True)
+        if data["name"].lower() == station_name.lower()
+    ]
+
+def shortest_between_names(
+        graph,
+        start_name,
+        end_name
+):
+
+    starts = find_station_nodes(
+        graph,
+        start_name
+    )
+
+    ends = find_station_nodes(
+        graph,
+        end_name
+    )
+
+    best_path = None
+    best_time = float("inf")
+
+    for s in starts:
+
+        for e in ends:
+
+            try:
+
+                path = nx.shortest_path(
+                    graph,
+                    s,
+                    e,
+                    weight="weight"
+                )
+
+                time = nx.shortest_path_length(
+                    graph,
+                    s,
+                    e,
+                    weight="weight"
+                )
+
+                if time < best_time:
+
+                    best_time = time
+                    best_path = path
+
+            except nx.NetworkXNoPath:
+                pass
+
+    return best_path, best_time
 
 def get_remote_last_modified() -> str | None:
-    """
-    Récupère la date de dernière modification du fichier GTFS distant
-    via un HEAD request (sans télécharger le fichier).
-    Retourne la valeur du header 'Last-Modified' ou None en cas d'échec.
-    """
     try:
         response = requests.head(GTFS_URL, timeout=10)
         response.raise_for_status()
@@ -53,10 +184,6 @@ def get_remote_last_modified() -> str | None:
 
 
 def load_cache_meta() -> dict:
-    """
-    Charge les métadonnées du cache local (date de téléchargement, Last-Modified distant).
-    Retourne un dict vide si le fichier n'existe pas.
-    """
     if os.path.exists(CACHE_META_FILE):
         try:
             with open(CACHE_META_FILE, 'r', encoding='utf-8') as f:
@@ -67,7 +194,6 @@ def load_cache_meta() -> dict:
 
 
 def save_cache_meta(last_modified: str):
-    """Sauvegarde les métadonnées du cache (date distante + date locale du téléchargement)."""
     meta = {
         'last_modified': last_modified,
         'downloaded_at': datetime.now().isoformat(),
@@ -78,20 +204,12 @@ def save_cache_meta(last_modified: str):
 
 
 def cache_is_valid(remote_last_modified: str | None) -> bool:
-    """
-    Vérifie si le cache local est à jour en comparant le header Last-Modified
-    distant avec celui enregistré lors du dernier téléchargement.
-
-    Retourne True si le cache est valide (pas besoin de re-télécharger).
-    """
-    # Vérifier que tous les fichiers CSV existent dans le cache
     for name in FILES_TO_LOAD:
         csv_path = os.path.join(CACHE_DIR, name.replace('.txt', '.csv'))
         if not os.path.exists(csv_path):
             print(f" Fichier manquant dans le cache : {name}")
             return False
 
-    # Si on n'a pas pu récupérer la date distante, on se fie au cache existant
     if remote_last_modified is None:
         print("  Date distante indisponible — utilisation du cache existant.")
         return True
@@ -100,18 +218,14 @@ def cache_is_valid(remote_last_modified: str | None) -> bool:
     cached_last_modified = meta.get('last_modified')
 
     if cached_last_modified and cached_last_modified == remote_last_modified:
-        print(f" Cache à jour (Last-Modified : {cached_last_modified})")
+        print(f" Cache GTFS à jour (Last-Modified : {cached_last_modified})")
         return True
 
-    print(f" Cache périmé — ancienne date : {cached_last_modified or 'inconnue'}")
+    print(f" Cache GTFS périmé — ancienne date : {cached_last_modified or 'inconnue'}")
     return False
 
 
 def load_from_cache() -> dict:
-    """
-    Charge les DataFrames depuis les CSV locaux dans ../data/.
-    Retourne un dictionnaire {nom_fichier: DataFrame}.
-    """
     print(" Chargement des données depuis le cache local...")
     dataframes = {}
     for file_name in FILES_TO_LOAD:
@@ -124,9 +238,6 @@ def load_from_cache() -> dict:
 
 
 def save_to_cache(dataframes: dict):
-    """
-    Sauvegarde les DataFrames en CSV dans ../data/ pour les réutiliser.
-    """
     print(" Sauvegarde des données dans le cache local...")
     for key, df in dataframes.items():
         csv_path = os.path.join(CACHE_DIR, f"{key}.csv")
@@ -135,180 +246,110 @@ def save_to_cache(dataframes: dict):
 
 
 def download_gtfs() -> dict | None:
-    """
-    Télécharge le fichier GTFS depuis le serveur distant, l'extrait et retourne
-    un dictionnaire de DataFrames. Sauvegarde aussi les CSV en cache.
-    """
     print(" Téléchargement du fichier GTFS statique (peut être lourd ~100Mo+)...")
-
     try:
         response = requests.get(GTFS_URL, timeout=120)
         response.raise_for_status()
-
         with zipfile.ZipFile(io.BytesIO(response.content)) as z:
             print(" Extraction des fichiers...")
             dataframes = {}
-
             for file_name in z.namelist():
                 if any(file_name.endswith(f) for f in FILES_TO_LOAD):
                     df = pd.read_csv(z.open(file_name), low_memory=False)
                     key = file_name.replace('.txt', '')
                     dataframes[key] = df
                     print(f"    Extrait : {file_name} ({len(df)} lignes)")
-
         return dataframes
-
     except Exception as e:
         print(f" Erreur lors du téléchargement du GTFS : {e}")
         return None
 
 
-def fetch_static_gtfs() -> dict | None:
+def fetch_static_gtfs() -> tuple[dict | None, str | None]:
     """
-    Point d'entrée principal pour obtenir les données GTFS.
-    - Si le cache local est à jour → charge depuis ../data/ (rapide)
-    - Sinon → télécharge depuis le serveur, sauvegarde en cache, puis retourne les données
+    Retourne (dataframes, gtfs_last_modified).
+    gtfs_last_modified est transmis à build_networkx_graph pour le cache graphe.
     """
     ensure_cache_dir()
-
-    # 1. Vérifier la date distante (HEAD request léger)
     remote_last_modified = get_remote_last_modified()
 
-    # 2. Cache valide ? → chargement local
     if cache_is_valid(remote_last_modified):
-        return load_from_cache()
+        return load_from_cache(), remote_last_modified
 
-    # 3. Cache périmé ou absent → téléchargement complet
     dataframes = download_gtfs()
     if dataframes is None:
-        # Téléchargement échoué : fallback sur le cache existant s'il y en a un
         meta = load_cache_meta()
         if meta:
-            print("  Téléchargement échoué — utilisation du cache existant (potentiellement périmé).")
-            return load_from_cache()
-        return None
+            print("  Téléchargement échoué — utilisation du cache existant.")
+            return load_from_cache(), meta.get('last_modified')
+        return None, None
 
-    # 4. Sauvegarder les nouvelles données + mettre à jour les métadonnées
     save_to_cache(dataframes)
     if remote_last_modified:
         save_cache_meta(remote_last_modified)
 
-    return dataframes
+    return dataframes, remote_last_modified
 
 
 # ---------------------------------------------------------------------------
-# API Temps Réel — PRIM Île-de-France Mobilités (SIRI Lite)
-# Doc : https://prim.iledefrance-mobilites.fr/marketplace/stop-monitoring
-# Compte PRIM requis. Clé API à mettre dans api.env (lue au démarrage).
-# Quota : 1 000 000 requêtes / jour.
+# API Temps Réel PRIM
 # ---------------------------------------------------------------------------
 
-# URL du endpoint Stop Monitoring IDFM
 PRIM_STOP_MONITORING_URL = "https://prim.iledefrance-mobilites.fr/marketplace/stop-monitoring"
 
 
 def _to_stif_ref(stop_id: str) -> str:
-    """
-    Convertit un identifiant d'arrêt en format STIF long attendu par PRIM.
-
-    PRIM accepte UNIQUEMENT le format :  "STIF:StopPoint:Q:{id}:"
-    Les formats suivants sont convertis automatiquement :
-      - "IDFM:463079"   → "STIF:StopPoint:Q:463079:"
-      - "463079"        → "STIF:StopPoint:Q:463079:"
-      - "STIF:StopPoint:Q:463079:"  → inchangé (déjà correct)
-
-    L'ID numérique se trouve dans le GTFS IDFM : colonne `stop_id` de stops.txt,
-    en retirant le préfixe "IDFM:".
-    """
     if stop_id.startswith("STIF:StopPoint:Q:"):
-        return stop_id  # déjà au bon format
+        return stop_id
     numeric_id = stop_id.replace("IDFM:", "").strip(":")
     return f"STIF:StopPoint:Q:{numeric_id}:"
 
 
 def fetch_realtime_departures(stop_id: str, line_id: str | None = None, debug: bool = False) -> list:
-    """
-    Récupère les prochains passages en temps réel pour un arrêt donné,
-    via l'API SIRI Lite Stop Monitoring du portail PRIM (Île-de-France Mobilités).
-
-    :param stop_id:  ID de l'arrêt dans n'importe quel format IDFM :
-                     "IDFM:463079", "463079" ou "STIF:StopPoint:Q:463079:"
-    :param line_id:  Optionnel — filtre par ligne (ex: "IDFM:C01371")
-    :param debug:    Si True, affiche la réponse SIRI brète complète en cas d'erreur
-    :return:         Liste de dicts avec les clés : line, destination, delay_seconds, real_time.
-    """
     monitoring_ref = _to_stif_ref(stop_id)
-
-    params: dict = {
-        "MonitoringRef": monitoring_ref,
-        # Paramètres optionnels utiles :
-        # "MaximumStopVisits": 10,       # Nombre max de passages retournés
-        # "PreviewInterval": "PT30M",    # Fenêtre de temps (ISO 8601 duration)
-    }
+    params: dict = {"MonitoringRef": monitoring_ref}
     if line_id:
-        # La ligne doit aussi être au format STIF : "STIF:Line::C01371:"
         params["LineRef"] = line_id
-
-    headers = {
-        "Accept": "application/json",
-        "apikey": API_KEY.strip(),
-    }
+    headers = {"Accept": "application/json", "apikey": API_KEY.strip()}
 
     try:
         print(f" Appel API PRIM IDFM — MonitoringRef={monitoring_ref}...")
-        response = requests.get(
-            PRIM_STOP_MONITORING_URL,
-            params=params,
-            headers=headers,
-            timeout=10,
-        )
+        response = requests.get(PRIM_STOP_MONITORING_URL, params=params, headers=headers, timeout=10)
 
         if response.status_code == 200:
             data = response.json()
             results = parse_siri_response(data)
             if not results and debug:
-                print("  Réponse 200 mais aucun passage trouvé. Réponse SIRI brute :")
                 print(json.dumps(data, indent=2, ensure_ascii=False))
             return results
-
-        # --- Gestion des erreurs HTTP ---
         elif response.status_code == 401:
-            print(" Clé API invalide ou absente (401). Vérifiez api.env et votre compte PRIM.")
+            print(" Clé API invalide (401).")
         elif response.status_code == 429:
-            print("  Quota dépassé (429). Attendez avant de re-requêter.")
+            print("  Quota dépassé (429).")
         else:
-            # PRIM retourne parfois du SIRI dans le corps même en 400 (erreur sémantique)
-            # On affiche toujours la réponse complète pour faciliter le diagnostic
             print(f" Erreur API PRIM ({response.status_code})")
             try:
                 siri_error = response.json()
-                # Extraire le message d'erreur SIRI si présent
                 deliveries = (
                     siri_error.get("Siri", {})
                               .get("ServiceDelivery", {})
                               .get("StopMonitoringDelivery", [{}])
                 )
                 for d in deliveries:
-                    status = d.get("Status", "?")
                     error_condition = d.get("ErrorCondition", {})
                     error_text = (
                         error_condition.get("Description", {}).get("value")
                         or error_condition.get("OtherError", {}).get("ErrorText")
                         or str(error_condition)
                     )
-                    print(f"   SIRI Status : {status}")
                     if error_text:
                         print(f"   SIRI Erreur : {error_text}")
-                if debug:
-                    print("   Réponse complète :")
-                    print(json.dumps(siri_error, indent=2, ensure_ascii=False))
             except Exception:
                 print(f"   Réponse brute : {response.text}")
-
         return []
 
     except requests.exceptions.Timeout:
-        print("  Timeout — le serveur PRIM n'a pas répondu dans les 10s.")
+        print("  Timeout PRIM.")
         return []
     except Exception as e:
         print(f"  Impossible de joindre l'API PRIM: {e}")
@@ -316,15 +357,6 @@ def fetch_realtime_departures(stop_id: str, line_id: str | None = None, debug: b
 
 
 def parse_siri_response(data: dict) -> list:
-    """
-    Extrait les passages depuis une réponse SIRI Lite PRIM IDFM.
-
-    Particularités de la réponse PRIM (différentes du SIRI générique) :
-    - LineRef, DestinationName, etc. sont des objets {"value": "..."} et non des strings
-    - AimedDepartureTime est souvent absent ; on utilise DepartureStatus à la place
-    - Le retard est 0 quand DepartureStatus == "onTime" ; sinon on calcule si les deux
-      timestamps sont présents.
-    """
     results = []
     try:
         deliveries = (
@@ -335,15 +367,12 @@ def parse_siri_response(data: dict) -> list:
         for delivery in deliveries:
             for visit in delivery.get('MonitoredStopVisit', []):
                 journey = visit.get('MonitoredVehicleJourney', {})
-                call    = journey.get('MonitoredCall', {})   # MonitoredCall est dans journey, pas dans visit
+                call    = journey.get('MonitoredCall', {})
 
-                # LineRef est un objet {"value": "STIF:Line::C01381:"}
-                line_raw = journey.get('LineRef', {})
-                line_ref = line_raw.get('value', '') if isinstance(line_raw, dict) else str(line_raw)
-                # On extrait juste l'ID court : "STIF:Line::C01381:" → "C01381"
+                line_raw   = journey.get('LineRef', {})
+                line_ref   = line_raw.get('value', '') if isinstance(line_raw, dict) else str(line_raw)
                 line_short = line_ref.split('::')[-1].rstrip(':') if '::' in line_ref else line_ref
 
-                # DestinationName est une liste d'objets {"value": "..."}
                 dest_list   = journey.get('DestinationName', [])
                 destination = dest_list[0].get('value', 'Inconnu') if dest_list else 'Inconnu'
 
@@ -353,14 +382,11 @@ def parse_siri_response(data: dict) -> list:
                 stop_list = call.get('StopPointName', [])
                 stop_name = stop_list[0].get('value', '') if stop_list else ''
 
-                at_stop = call.get('VehicleAtStop', False)
-
-                # Horaires
+                at_stop       = call.get('VehicleAtStop', False)
                 expected_time = call.get('ExpectedDepartureTime') or call.get('ExpectedArrivalTime')
                 aimed_time    = call.get('AimedDepartureTime')    or call.get('AimedArrivalTime')
-                dep_status    = call.get('DepartureStatus', '')  # "onTime", "delayed", ...
+                dep_status    = call.get('DepartureStatus', '')
 
-                # Minutes restantes avant depart
                 minutes_left = None
                 if expected_time:
                     try:
@@ -370,13 +396,12 @@ def parse_siri_response(data: dict) -> list:
                     except Exception:
                         pass
 
-                # Calcul du retard
                 if aimed_time and expected_time:
                     delay = calculate_delay(expected_time, aimed_time)
                 elif dep_status.lower() == 'ontime':
                     delay = 0
                 else:
-                    delay = None  # delayed sans timestamp precis
+                    delay = None
 
                 if expected_time:
                     results.append({
@@ -397,72 +422,50 @@ def parse_siri_response(data: dict) -> list:
 
 
 def calculate_delay(expected_time_str: str, aimed_time_str: str) -> int:
-    """
-    Calcule le retard en secondes entre l'heure réelle (expected) et l'heure théorique (aimed).
-
-    Args:
-        expected_time_str: Heure réelle de départ  (ex: "2026-06-16T14:35:00+02:00")
-        aimed_time_str:    Heure théorique de départ (ex: "2026-06-16T14:32:00+02:00")
-
-    Returns:
-        Retard en secondes (positif = retard, négatif = avance, 0 = à l'heure ou erreur)
-    """
     if not expected_time_str or not aimed_time_str:
         return 0
 
-    def parse_iso_date(date_str: str) -> datetime:
-        return datetime.fromisoformat(date_str.replace('Z', '+00:00'))
+    def parse_iso(s):
+        return datetime.fromisoformat(s.replace('Z', '+00:00'))
 
     try:
-        return int((parse_iso_date(expected_time_str) - parse_iso_date(aimed_time_str)).total_seconds())
-    except ValueError as e:
-        print(f"  Erreur de format de date : {e} | expected={expected_time_str} aimed={aimed_time_str}")
-        return 0
+        return int((parse_iso(expected_time_str) - parse_iso(aimed_time_str)).total_seconds())
     except Exception as e:
-        print(f" Erreur inattendue lors du calcul du retard : {e}")
+        print(f"  Erreur calcul retard : {e}")
         return 0
 
 
 # ---------------------------------------------------------------------------
-# Traitement du graphe
+# Prétraitement
 # ---------------------------------------------------------------------------
 
 def process_graph_data(gtfs_data: dict) -> dict | None:
-    """Transforme les DataFrames bruts en structures utilisables pour le graphe (métro uniquement)."""
     if not gtfs_data:
         return None
 
-    stops = gtfs_data['stops']
-    routes = gtfs_data['routes']
+    stops      = gtfs_data['stops']
+    routes     = gtfs_data['routes']
     stop_times = gtfs_data['stop_times']
-    trips = gtfs_data['trips']
+    trips      = gtfs_data['trips']
 
-    # Filtrer uniquement le Métro (route_type = 1 dans GTFS IDFM)
-    metro_routes = routes[routes['route_type'] == 1]
+    metro_routes    = routes[routes['route_type'] == 1]
     metro_route_ids = set(metro_routes['route_id'])
     print(f"{len(metro_routes)} lignes de métro identifiées.")
 
-    metro_trips = trips[trips['route_id'].isin(metro_route_ids)]
+    metro_trips    = trips[trips['route_id'].isin(metro_route_ids)]
     metro_trip_ids = set(metro_trips['trip_id'])
 
     metro_stop_times = stop_times[stop_times['trip_id'].isin(metro_trip_ids)].copy()
-    print(f"  {len(metro_stop_times)} passages de métro extraits pour calcul des durées.")
+    metro_stop_ids   = set(metro_stop_times["stop_id"])
+    metro_stops      = stops[stops["stop_id"].isin(metro_stop_ids)]
 
-    def time_to_seconds(t_str: str) -> int:
-        try:
-            h, m, s = map(int, str(t_str).split(':'))
-            return h * 3600 + m * 60 + s
-        except Exception:
-            return 0
-
-    metro_stop_times['arrival_sec'] = metro_stop_times['arrival_time'].apply(time_to_seconds)
-    metro_stop_times['departure_sec'] = metro_stop_times['departure_time'].apply(time_to_seconds)
+    print(f"  {len(metro_stop_times)} passages extraits | {len(metro_stops)} stations")
 
     return {
-        'stops': stops,
-        'routes': metro_routes,
-        'stop_times': metro_stop_times,
-        'trips': metro_trips,
+        "stops":      metro_stops,
+        "routes":     metro_routes,
+        "trips":      metro_trips,
+        "stop_times": metro_stop_times,
     }
 
 
@@ -471,59 +474,248 @@ def process_graph_data(gtfs_data: dict) -> dict | None:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    # 1. Charger les données statiques (cache local si dispo et à jour, sinon téléchargement)
-    gtfs_raw = fetch_static_gtfs()
 
-    if gtfs_raw:
-        # 2. Pré-traiter pour le graphe
-        graph_data = process_graph_data(gtfs_raw)
+    print("=== Chargement du réseau métro ===\n")
 
-        if graph_data:
-            print("\n--- APERÇU DES DONNÉES ---")
-            print(f"Stations totales : {len(graph_data['stops'])}")
-            print(f"Exemple de station : {graph_data['stops'].iloc[0]['stop_name']}")
+    # 1. GTFS
+    gtfs_raw, gtfs_last_modified = fetch_static_gtfs()
+    if not gtfs_raw:
+        print("Impossible de charger les données statiques.")
+        exit()
 
+    # 2. Prétraitement
+    graph_data = process_graph_data(gtfs_raw)
+    if not graph_data:
+        print("Échec du pré-traitement.")
+        exit()
+
+    # 3. Graphe (cache ou reconstruction)
+    # gtfs_last_modified est transmis pour que graph_builder sache
+    # si son pickle est encore valide
+    metro_graph = build_networkx_graph(
+        graph_data,
+        gtfs_last_modified=gtfs_last_modified,
+    )
+
+    # =====================================================
+    # VÉRIFICATIONS
+    # =====================================================
+
+    import networkx as nx
+
+    # 1. Taille du graphe
+    print(f"\n[GRAPHE] {metro_graph.number_of_nodes()} nœuds | {metro_graph.number_of_edges()} arêtes")
+    print(f"[GRAPHE] Connecté : {nx.is_connected(metro_graph)}")
+
+    # 2. Exemples d'arêtes (trajets + correspondances)
+    print("\n[ARÊTES] Exemples :")
+    for i, (u, v, data) in enumerate(metro_graph.edges(data=True)):
+        kind   = "correspondance" if data.get("transfer") else "trajet"
+        u_name = metro_graph.nodes[u]["name"]
+        v_name = metro_graph.nodes[v]["name"]
+        u_line = metro_graph.nodes[u]["route_id"].split(":")[-1]
+        v_line = metro_graph.nodes[v]["route_id"].split(":")[-1]
+        print(f"  {u_name} (L{u_line}) <-> {v_name} (L{v_line}) | {data['weight']}s | {kind}")
+        if i >= 9:
+            break
+
+    # 3. Chemin le plus court entre deux stations
+    print("\n[CHEMIN] Châtelet → Nation :")
+    result = shortest_path_by_name(metro_graph, "Châtelet", "Nation")
+    if result:
+        duration, path = result
+        steps = format_path(metro_graph, path)
+        print(f"  Durée totale : {duration // 60} min {duration % 60}s")
+        for step in steps:
+            line = step['line'].split(':')[-1]
+            if step.get('transfer'):
+                print(f"  ↔ [correspondance {step['weight']}s] {step['station']}")
+            elif 'weight' in step:
+                print(f"  → {step['station']} (L{line}, {step['weight']}s)")
+            else:
+                print(f"  ◎ {step['station']} (L{line})")
+
+    # 4. Hubs (stations les plus connectées)
+    print("\n[HUBS] Top 5 :")
+    top = sorted(metro_graph.degree(), key=lambda x: x[1], reverse=True)[:5]
+    for node_id, degree in top:
+        name = metro_graph.nodes[node_id]["name"]
+        line = metro_graph.nodes[node_id]["route_id"].split(":")[-1]
+        print(f"  {name} (L{line}) — {degree} connexions")
+
+    # 5. Sanity check arêtes
+    transfers = [(u, v) for u, v, d in metro_graph.edges(data=True) if d.get("transfer")]
+    lines     = [(u, v) for u, v, d in metro_graph.edges(data=True) if not d.get("transfer")]
+    print(f"\n[SANITY] {len(lines)} arêtes trajet | {len(transfers)} correspondances")
+
+    # 6. Démo update temps réel : on simule un retard sur une arête
+    print("\n[RT] Simulation d'un retard sur Châtelet → Les Halles :")
+    src_nodes = find_nodes_by_station_name(metro_graph, "Châtelet")
+    if src_nodes:
+        u = src_nodes[0]
+        neighbors = list(metro_graph.neighbors(u))
+        if neighbors:
+            v = neighbors[0]
+            old_w = metro_graph[u][v]['weight']
+            update_edge_weight(metro_graph, u, v, old_w + 120)
+            print(f"  {metro_graph.nodes[u]['name']} <-> {metro_graph.nodes[v]['name']} : {old_w}s → {metro_graph[u][v]['weight']}s")
+            reset_all_weights(metro_graph)
+            print(f"  Après reset : {metro_graph[u][v]['weight']}s (valeur statique restaurée)")
+
+    # 7. Temps réel PRIM
+    print("\n=== TEMPS RÉEL ===")
+    try:
+        from collections import defaultdict
+        import networkx as nx
+
+        route_names = graph_data["routes"].set_index("route_id")["route_short_name"].to_dict()
+
+        edges_by_route: dict[str, list] = defaultdict(list)
+        for u, v, data in metro_graph.edges(data=True):
+            if not data.get("transfer"):
+                edges_by_route[data["route_id"]].append((u, v, data["weight"]))
+
+        def reconstruct_ordered_path(sub: nx.Graph) -> list[str] | None:
+            """
+            Reconstruit la séquence ordonnée des nœuds d'une ligne.
+            - Ligne simple (2 terminus de degré 1) : chemin hamiltonien depuis un terminus.
+            - Ligne circulaire (tous degrés == 2) : on part d'un nœud quelconque.
+            Retourne None si la structure est trop irrégulière (branches, données incomplètes).
+            """
+            degrees = dict(sub.degree())
+            endpoints = [n for n, d in degrees.items() if d == 1]
+            
+            if len(endpoints) == 2:
+                start = endpoints[0]
+            elif all(d == 2 for d in degrees.values()):
+                # Circulaire : on part de n'importe où
+                start = next(iter(sub.nodes))
+            else:
+                return None  # branches ou données incomplètes
+
+            # Parcours en chaîne (chaque nœud a au plus 2 voisins sur la ligne)
+            path = [start]
+            prev = None
+            current = start
             while True:
-                # 3. Tester le fetch Temps Réel
-                realtime_data = fetch_realtime_departures(TEST_STOP_ID, debug=True)
+                neighbors = [n for n in sub.neighbors(current) if n != prev]
+                if not neighbors:
+                    break
+                nxt = neighbors[0]
+                if nxt == start:
+                    # Bouclage : ligne circulaire complète
+                    path.append(nxt)
+                    break
+                path.append(nxt)
+                prev = current
+                current = nxt
+                if len(path) > len(sub.nodes) + 1:
+                    break  # sécurité anti-boucle infinie
 
-                print(f"\n--- TEMPS RÉEL {datetime.now().strftime('%H:%M:%S')} — {TEST_STOP_ID} ---")
-                if not realtime_data:
-                    print("  (aucun passage disponible)")
-                for dep in realtime_data:
-                    line     = dep.get('line', '?')
-                    dest     = dep.get('destination', '?')
-                    mins     = dep.get('minutes_left')
-                    delay    = dep.get('delay_seconds')
-                    at_stop  = dep.get('at_stop', False)
-                    expected = dep.get('expected_time', '')[:19].replace('T', ' ')
+            # Chemin valide si on a traversé tous les nœuds
+            if len(set(path)) == len(sub.nodes):
+                return path
+            return None
 
-                    if at_stop:
-                        time_str = "à quai   "
-                    elif mins == 0:
-                        time_str = "à l'arrêt   "
-                    elif mins is not None:
-                        time_str = f"dans {mins:>2} min  "
-                    else:
-                        time_str = expected
 
-                    if at_stop:
-                        status_icon = ""
-                    elif delay is None:
-                        status_icon = f" {dep.get('dep_status', '?')}"
-                    elif delay > 60:
-                        status_icon = f"+{delay//60}min{delay%60:02d}s"
-                    elif delay < -30:
-                        status_icon = f"-{abs(delay)//60}min{abs(delay)%60:02d}s"
-                    else:
-                        status_icon = ""
+        def print_direction(sub, graph, ordered, label_fwd, label_bwd):
+            """Affiche les deux sens d'une ligne ordonnée."""
+            # Sens aller
+            print(f"\n  ▶ {label_fwd}")
+            for i in range(len(ordered) - 1):
+                a, b = ordered[i], ordered[i + 1]
+                if not sub.has_edge(a, b):
+                    continue
+                w = sub[a][b]["weight"]
+                print(f"    {graph.nodes[a]['name']:<35} → {graph.nodes[b]['name']:<35} {w:>4}s  ({w // 60}min {w % 60:02d}s)")
 
-                    print(f"  Ligne {line:>6}  →  {dest:<30} {time_str}  {status_icon}")
+            # Sens retour
+            print(f"\n  ◀ {label_bwd}")
+            for i in range(len(ordered) - 1, 0, -1):
+                a, b = ordered[i], ordered[i - 1]
+                if not sub.has_edge(a, b):
+                    continue
+                w = sub[a][b]["weight"]
+                print(f"    {graph.nodes[a]['name']:<35} → {graph.nodes[b]['name']:<35} {w:>4}s  ({w // 60}min {w % 60:02d}s)")
 
-                time.sleep(5)
 
-            print("\n Données prêtes pour la construction du graphe et l'algo Dijkstra !")
-        else:
-            print(" Échec du pré-traitement des données.")
-    else:
-        print(" Impossible de charger les données statiques. Vérifiez votre connexion.")
+        for route_id, edge_list in sorted(edges_by_route.items()):
+            line_name = route_names.get(route_id, route_id)
+
+            sub = nx.Graph()
+            seen_edges = set()
+            for u, v, w in edge_list:
+                key = (min(u, v), max(u, v))  # clé canonique non-orientée
+                if key in seen_edges:
+                    # Moyenne avec le poids déjà enregistré
+                    sub[key[0]][key[1]]["weight"] = (sub[key[0]][key[1]]["weight"] + w) // 2
+                else:
+                    seen_edges.add(key)
+                    sub.add_edge(u, v, weight=w)
+
+            print(f"\n{'='*60}")
+
+            ordered = reconstruct_ordered_path(sub)
+
+            if ordered is None:
+                print(f"  Ligne {line_name}  (structure irrégulière — affichage brut)")
+                print(f"{'='*60}")
+                for u, v, w in edge_list:
+                    print(f"  {metro_graph.nodes[u]['name']} <-> {metro_graph.nodes[v]['name']} | {w}s")
+                continue
+
+            is_circular = ordered[0] == ordered[-1]
+            start_name  = metro_graph.nodes[ordered[0]]["name"]
+            end_name    = metro_graph.nodes[ordered[-2 if is_circular else -1]]["name"]
+
+            if is_circular:
+                print(f"  Ligne {line_name}  (circulaire — {start_name})")
+            else:
+                print(f"  Ligne {line_name}  ({start_name} ↔ {end_name})")
+            print(f"{'='*60}")
+
+            print_direction(
+                sub, metro_graph, ordered,
+                label_fwd=f"{start_name} → {end_name}",
+                label_bwd=f"{end_name} → {start_name}",
+            )
+
+            import matplotlib.pyplot as plt
+            import networkx as nx
+
+            
+
+        display_network(metro_graph)
+
+        while True:
+
+            start = input(
+                "\nStation de départ : "
+            )
+
+            end = input(
+                "Station d'arrivée : "
+            )
+
+            path, duration = shortest_between_names(
+                metro_graph,
+                start,
+                end
+            )
+
+            if path is None:
+
+                print(
+                    "Aucun chemin trouvé."
+                )
+
+                continue
+
+            display_route(
+                metro_graph,
+                path,
+                duration
+            )
+
+    except KeyboardInterrupt:
+        print("\nArrêt demandé par l'utilisateur.")
