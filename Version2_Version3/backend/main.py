@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 from datetime import datetime
 from graph_builder import (
     build_networkx_graph,
+    get_or_build_graph,
     shortest_path_by_name,
     format_path,
     update_edge_weight,
@@ -477,24 +478,43 @@ if __name__ == "__main__":
 
     print("=== Chargement du réseau métro ===\n")
 
-    # 1. GTFS
-    gtfs_raw, gtfs_last_modified = fetch_static_gtfs()
-    if not gtfs_raw:
-        print("Impossible de charger les données statiques.")
-        exit()
+    # 1. Vérification légère (HEAD request, pas de téléchargement)
+    #    pour savoir si le graphe en cache est encore valide.
+    ensure_cache_dir()
+    gtfs_last_modified = get_remote_last_modified()
 
-    # 2. Prétraitement
-    graph_data = process_graph_data(gtfs_raw)
-    if not graph_data:
-        print("Échec du pré-traitement.")
-        exit()
+    # 2. callback appelé UNIQUEMENT si le graphe en cache est périmé/absent.
+    #    C'est ici, et seulement ici, que les CSV GTFS (stop_times ~1.3M lignes)
+    #    sont chargés ou téléchargés.
+    def _load_gtfs_for_graph():
+        gtfs_raw = (
+            load_from_cache()
+            if cache_is_valid(gtfs_last_modified)
+            else (download_gtfs() or _fallback_to_cache())
+        )
+        if gtfs_raw is None:
+            return None
 
-    # 3. Graphe (cache ou reconstruction)
-    # gtfs_last_modified est transmis pour que graph_builder sache
-    # si son pickle est encore valide
-    metro_graph = build_networkx_graph(
-        graph_data,
+        # Sauvegarder le cache GTFS si on vient de télécharger
+        if not cache_is_valid(gtfs_last_modified):
+            save_to_cache(gtfs_raw)
+            if gtfs_last_modified:
+                save_cache_meta(gtfs_last_modified)
+
+        return process_graph_data(gtfs_raw)
+
+    def _fallback_to_cache():
+        meta = load_cache_meta()
+        if meta:
+            print("  Téléchargement échoué — utilisation du cache existant.")
+            return load_from_cache()
+        return None
+
+    # 3. Graphe : charge directement le pickle si possible, sinon déclenche
+    #    le chargement GTFS via le callback ci-dessus.
+    metro_graph = get_or_build_graph(
         gtfs_last_modified=gtfs_last_modified,
+        load_gtfs_callback=_load_gtfs_for_graph,
     )
 
     # =====================================================
@@ -568,7 +588,7 @@ if __name__ == "__main__":
         from collections import defaultdict
         import networkx as nx
 
-        route_names = graph_data["routes"].set_index("route_id")["route_short_name"].to_dict()
+        route_names = metro_graph.graph.get("route_names", {})
 
         edges_by_route: dict[str, list] = defaultdict(list)
         for u, v, data in metro_graph.edges(data=True):

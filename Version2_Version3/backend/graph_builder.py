@@ -210,14 +210,56 @@ def build_transfer_edges(graph: nx.Graph, transfer_time: int = DEFAULT_TRANSFER_
                     )
 
 
+def get_or_build_graph(
+    gtfs_last_modified: str | None,
+    load_gtfs_callback,
+    transfer_time: int = DEFAULT_TRANSFER_TIME,
+) -> nx.Graph:
+    """
+    Point d'entrée optimisé — à utiliser à la place de build_networkx_graph
+    directement depuis main.py.
+
+    Évite de charger les CSV GTFS (stop_times ~1.3M lignes) quand le graphe
+    en cache est déjà à jour.
+
+    Stratégie :
+      1. Vérifier le cache pickle avec gtfs_last_modified (déjà connu via un
+         simple HEAD request, donc pas besoin des CSV pour cette étape).
+      2. Si valide → retourner directement le graphe, AUCUN chargement GTFS.
+      3. Si invalide/absent → appeler load_gtfs_callback() (qui charge les
+         CSV ou télécharge le GTFS), prétraiter, puis reconstruire le graphe.
+
+    :param gtfs_last_modified: Last-Modified distant (depuis un HEAD request léger)
+    :param load_gtfs_callback: fonction sans argument qui retourne graph_data
+                                (dict avec stops/routes/trips/stop_times déjà filtrés métro).
+                                N'est appelée QUE si le cache graphe est périmé.
+    :param transfer_time: temps de correspondance en secondes
+    """
+    cached = load_graph_from_cache(gtfs_last_modified)
+    if cached is not None:
+        print("[GRAPH] Cache graphe valide — chargement du GTFS complet ignoré ✓")
+        return cached
+
+    # Cache absent ou périmé : on a besoin des données GTFS complètes
+    print("[GRAPH] Cache graphe absent/périmé — chargement des données GTFS nécessaire...")
+    graph_data = load_gtfs_callback()
+    if graph_data is None:
+        raise RuntimeError("Impossible de charger les données GTFS pour reconstruire le graphe.")
+
+    return build_networkx_graph(graph_data, gtfs_last_modified, transfer_time)
+
+
 def build_networkx_graph(
     graph_data: dict,
     gtfs_last_modified: str | None = None,
     transfer_time: int = DEFAULT_TRANSFER_TIME,
 ) -> nx.Graph:
     """
-    Point d'entrée principal.
+    Construit le graphe depuis des données GTFS déjà chargées en mémoire.
     Tente d'abord le cache pickle, reconstruit si nécessaire.
+
+    Note : si vous ne savez pas encore si le GTFS doit être chargé, préférez
+    get_or_build_graph() qui évite le chargement GTFS quand c'est inutile.
 
     gtfs_last_modified : valeur du header Last-Modified distant (depuis main.py).
     """
@@ -258,6 +300,15 @@ def build_networkx_graph(
 
     build_transfer_edges(graph, transfer_time)
     print(f"[GRAPH] Arêtes totales (trajet + correspondances) : {graph.number_of_edges()}")
+
+    # Stocker les métadonnées légères (noms de lignes) directement dans le
+    # graphe pour qu'elles survivent au cache pickle, sans dépendre du
+    # rechargement de routes.csv à chaque run.
+    routes_df = graph_data.get("routes")
+    if routes_df is not None:
+        graph.graph["route_names"] = (
+            routes_df.set_index("route_id")["route_short_name"].astype(str).to_dict()
+        )
 
     save_graph_to_cache(graph, gtfs_last_modified)
     return graph
