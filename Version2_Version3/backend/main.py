@@ -5,7 +5,7 @@ import io
 import os
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from graph_builder import (
     build_networkx_graph,
     get_or_build_graph,
@@ -173,6 +173,16 @@ def _to_stif_ref(stop_id: str) -> str:
         return stop_id
     numeric_id = stop_id.replace("IDFM:", "").strip(":")
     return f"STIF:StopPoint:Q:{numeric_id}:"
+
+def _to_stif_line_ref(route_id: str) -> str:
+    """
+    Convertit un route_id GTFS (ex. 'IDFM:C01371')
+    en LineRef PRIM IDFM (ex. 'STIF:Line::C01371:').
+    """
+    if route_id.startswith("STIF:Line::"):
+        return route_id  # Déjà au bon format
+    numeric_id = route_id.replace("IDFM:", "").strip(":")
+    return f"STIF:Line::{numeric_id}:"
 
 
 def fetch_realtime_departures(stop_id: str, line_id: str | None = None, debug: bool = False) -> list:
@@ -365,7 +375,169 @@ if __name__ == "__main__":
     if not intersections:
         print("  Aucune intersection détectée — vérifier parent_station dans le GTFS")
 
-    # 8. Boucle interactive de recherche d'itinéraire
+    # ---------------------------------------------------------------------------
+    # Temps réel : mise à jour des poids et recalcul du trajet
+    # ---------------------------------------------------------------------------
+
+    import threading
+
+    def _parse_expected_seconds(time_str: str) -> float | None:
+        """Retourne dans combien de secondes part le prochain véhicule."""
+        if not time_str:
+            return None
+        try:
+            # Format ISO 8601 : 2024-06-22T14:35:00+02:00
+            from datetime import timezone
+            dt = datetime.fromisoformat(time_str)
+            now = datetime.now(timezone.utc).astimezone(dt.tzinfo)
+            delta = (dt - now).total_seconds()
+            return max(delta, 0)
+        except Exception:
+            return None
+
+
+    def _extract_path_segments(metro_graph, path: list) -> list[dict]:
+        """
+        Retourne une liste de segments : chaque segment = une ligne continue.
+        [
+        {
+            "line_id":   "IDFM:...",
+            "line_name": "1",
+            "stop_id":   "IDFM:...",   ← stop de montée
+            "edges":     [(u, v), ...]  ← arêtes du graphe concernées
+        },
+        ...
+        ]
+        Les transferts (changements de ligne) délimitent les segments.
+        """
+        segments = []
+        current = None
+
+        for i in range(len(path) - 1):
+            u, v = path[i], path[i + 1]
+            edge_data = metro_graph[u][v]
+            etype = edge_data.get("edge_type", "travel")
+
+            if etype == "transfer":
+                current = None  # On coupe le segment à chaque correspondance
+                continue
+
+            node_u = metro_graph.nodes[u]
+            line_id   = node_u.get("route_id", "")
+            line_name = node_u.get("line_name", "?")
+            stop_id   = node_u.get("stop_id", "")
+
+            if current is None or current["line_id"] != line_id:
+                current = {
+                    "line_id":   line_id,
+                    "line_name": line_name,
+                    "stop_id":   stop_id,
+                    "edges":     [],
+                }
+                segments.append(current)
+
+            current["edges"].append((u, v))
+
+        return segments
+
+
+    def _apply_realtime_weights(metro_graph, segments: list[dict]) -> int:
+        """
+        Pour chaque segment, appelle l'API PRIM et ajoute le temps d'attente
+        au poids de la première arête (montée dans le véhicule).
+        Retourne le nouveau temps total en secondes.
+        """
+        total = 0
+
+        for seg in segments:
+            # Temps de trajet statique sur ce segment
+            static_segment_time = sum(
+                metro_graph[u][v]["weight"] for u, v in seg["edges"]
+            )
+
+            # Appel API temps réel
+            line_ref = _to_stif_line_ref(seg["line_id"])
+            departures = fetch_realtime_departures(seg["stop_id"], line_id=line_ref, debug=True)
+
+            wait_seconds = 0
+            if departures:
+                # On prend le premier départ disponible
+                next_dep = departures[0]
+                secs = _parse_expected_seconds(next_dep.get("expected") or next_dep.get("aimed", ""))
+                if secs is not None:
+                    wait_seconds = secs
+                    print(f"  [RT] Ligne {seg['line_name']} depuis stop {seg['stop_id']} : "
+                        f"prochain départ dans {abs(int(wait_seconds)) // 60}min {abs(int(wait_seconds)) % 60}s à {datetime.strptime(str(datetime.now().time()), '%H:%M:%S.%f')+ timedelta(seconds=wait_seconds)}"
+                        f"(dest. {next_dep.get('destination', '?')})")
+                else:
+                    print(f"  [RT] Ligne {seg['line_name']} : impossible de parser l'heure de départ.")
+            else:
+                print(f"  [RT] Ligne {seg['line_name']} : aucune donnée temps réel, poids statique conservé.")
+
+            # Mise à jour du poids de la première arête avec le temps d'attente
+            if seg["edges"] and wait_seconds > 0:
+                u, v = seg["edges"][0]
+                original_weight = metro_graph[u][v]["weight"]
+                update_edge_weight(metro_graph, u, v, original_weight + wait_seconds)
+
+            total += static_segment_time + wait_seconds
+
+        return int(total)
+
+
+    def realtime_itinerary_loop(metro_graph, path: list, duration_static: int, refresh_interval: int = 30):
+        """
+        Boucle temps réel : met à jour les poids et réaffiche l'itinéraire
+        toutes les `refresh_interval` secondes.
+        Quitter avec Ctrl+C.
+        """
+        segments = _extract_path_segments(metro_graph, path)
+
+        if not segments:
+            print("[RT] Aucun segment exploitable pour le temps réel.")
+            return
+
+        print(f"\n[RT] Suivi temps réel démarré ({len(segments)} ligne(s) détectée(s)).")
+        print(f"[RT] Rafraîchissement toutes les {refresh_interval}s — Ctrl+C pour quitter.\n")
+
+        try:
+            while True:
+                print(f"\n{'='*60}")
+                print(f"[RT] Mise à jour — {datetime.now().strftime('%H:%M:%S')}")
+                print('='*60)
+
+                # Reset des poids avant chaque cycle
+                reset_all_weights(metro_graph)
+
+                # Appliquer les données temps réel et recalculer
+                new_total = _apply_realtime_weights(metro_graph, segments)
+
+                # Réafficher l'itinéraire avec les nouveaux poids
+                display_itinerary(metro_graph, path, new_total)
+
+                diff = new_total - duration_static
+                if diff > 0:
+                    print(f"  ⚠  Retard estimé : +{diff // 60}min {diff % 60}s par rapport au temps statique.")
+                elif diff < 0:
+                    print(f"  ✓  Avance estimée : {abs(diff) // 60}min {abs(diff) % 60}s.")
+                else:
+                    print(f"  ✓  Pas d'écart avec le temps statique.")
+
+                # Reset après affichage pour ne pas polluer le graphe
+                reset_all_weights(metro_graph)
+
+                print(f"\n[RT] Prochain rafraîchissement dans {refresh_interval}s...")
+                time.sleep(refresh_interval)
+
+        except KeyboardInterrupt:
+            reset_all_weights(metro_graph)
+            print("\n[RT] Suivi temps réel arrêté.")
+
+
+    # ---------------------------------------------------------------------------
+    # 8. Boucle interactive de recherche d'itinéraire 
+    # ---------------------------------------------------------------------------
+
     print("\n=== RECHERCHE D'ITINÉRAIRE ===")
     try:
         while True:
@@ -379,6 +551,12 @@ if __name__ == "__main__":
 
             duration, path = result
             display_itinerary(metro_graph, path, duration)
+
+            # Lancement du suivi temps réel
+            realtime_itinerary_loop(metro_graph, path, duration_static=duration, refresh_interval=30)
+
+            # Après Ctrl+C, on revient ici pour proposer un nouvel itinéraire
+            print("\n[INFO] Retour à la recherche d'itinéraire.")
 
     except KeyboardInterrupt:
         print("\nArrêt demandé par l'utilisateur.")
