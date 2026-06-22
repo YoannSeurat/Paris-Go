@@ -5,7 +5,6 @@ import io
 import os
 import json
 import time
-import matplotlib.pyplot as plt
 from datetime import datetime
 from graph_builder import (
     build_networkx_graph,
@@ -15,6 +14,9 @@ from graph_builder import (
     update_edge_weight,
     reset_all_weights,
     find_nodes_by_station_name,
+    get_ordered_stations,
+    get_route_short_name,
+    find_line_intersections,
 )
 
 
@@ -37,139 +39,8 @@ FILES_TO_LOAD  = ['stops.txt', 'routes.txt', 'trips.txt', 'stop_times.txt', 'tra
 # Cache GTFS
 # ---------------------------------------------------------------------------
 
-def display_network(graph):
-
-                pos = {}
-
-                for node, data in graph.nodes(data=True):
-
-                    lat = data.get("lat")
-                    lon = data.get("lon")
-
-                    if lat is not None and lon is not None:
-                        pos[node] = (lon, lat)
-
-                plt.figure(figsize=(15, 15))
-
-                nx.draw_networkx_edges(
-                    graph,
-                    pos,
-                    alpha=0.3,
-                    width=0.5
-                )
-
-                plt.axis("equal")
-                plt.show()
-
-def display_route(graph, path, duration):
-
-    print("\n===== ITINÉRAIRE =====\n")
-
-    print(
-        f"Durée totale : {duration//60} min "
-        f"{duration%60} s\n"
-    )
-
-    current_line = None
-
-    for node in path:
-
-        data = graph.nodes[node]
-
-        station = data["name"]
-        line = data["line"]
-
-        if line != current_line:
-
-            print(
-                f"\n--- Ligne {line} ---"
-            )
-
-            current_line = line
-
-        print(
-            f"   {station}"
-        )
-
 def ensure_cache_dir():
     os.makedirs(CACHE_DIR, exist_ok=True)
-
-import networkx as nx
-
-def shortest_route(graph, start_node, end_node):
-
-    path = nx.shortest_path(
-        graph,
-        source=start_node,
-        target=end_node,
-        weight="weight"
-    )
-
-    duration = nx.shortest_path_length(
-        graph,
-        source=start_node,
-        target=end_node,
-        weight="weight"
-    )
-
-    return path, duration
-
-def find_station_nodes(graph, station_name):
-
-    return [
-        node
-        for node, data in graph.nodes(data=True)
-        if data["name"].lower() == station_name.lower()
-    ]
-
-def shortest_between_names(
-        graph,
-        start_name,
-        end_name
-):
-
-    starts = find_station_nodes(
-        graph,
-        start_name
-    )
-
-    ends = find_station_nodes(
-        graph,
-        end_name
-    )
-
-    best_path = None
-    best_time = float("inf")
-
-    for s in starts:
-
-        for e in ends:
-
-            try:
-
-                path = nx.shortest_path(
-                    graph,
-                    s,
-                    e,
-                    weight="weight"
-                )
-
-                time = nx.shortest_path_length(
-                    graph,
-                    s,
-                    e,
-                    weight="weight"
-                )
-
-                if time < best_time:
-
-                    best_time = time
-                    best_path = path
-
-            except nx.NetworkXNoPath:
-                pass
-
-    return best_path, best_time
 
 def get_remote_last_modified() -> str | None:
     try:
@@ -582,160 +453,74 @@ if __name__ == "__main__":
             reset_all_weights(metro_graph)
             print(f"  Après reset : {metro_graph[u][v]['weight']}s (valeur statique restaurée)")
 
-    # 7. Temps réel PRIM
-    print("\n=== TEMPS RÉEL ===")
-    try:
-        from collections import defaultdict
-        import networkx as nx
+    # 7. Aperçu des lignes : séquence ordonnée station 1 - 2 - 3 - ...
+    print("\n=== LIGNES (séquence ordonnée des stations) ===")
 
-        route_names = metro_graph.graph.get("route_names", {})
+    all_route_ids = sorted({data["route_id"] for _, data in metro_graph.nodes(data=True)})
 
-        edges_by_route: dict[str, list] = defaultdict(list)
-        for u, v, data in metro_graph.edges(data=True):
-            if not data.get("transfer"):
-                edges_by_route[data["route_id"]].append((u, v, data["weight"]))
+    for route_id in all_route_ids:
+        line_name = get_route_short_name(metro_graph, route_id)
+        ordered = get_ordered_stations(metro_graph, route_id)
 
-        def reconstruct_ordered_path(sub: nx.Graph) -> list[str] | None:
-            """
-            Reconstruit la séquence ordonnée des nœuds d'une ligne.
-            - Ligne simple (2 terminus de degré 1) : chemin hamiltonien depuis un terminus.
-            - Ligne circulaire (tous degrés == 2) : on part d'un nœud quelconque.
-            Retourne None si la structure est trop irrégulière (branches, données incomplètes).
-            """
-            degrees = dict(sub.degree())
-            endpoints = [n for n, d in degrees.items() if d == 1]
-            
-            if len(endpoints) == 2:
-                start = endpoints[0]
-            elif all(d == 2 for d in degrees.values()):
-                # Circulaire : on part de n'importe où
-                start = next(iter(sub.nodes))
-            else:
-                return None  # branches ou données incomplètes
+        print(f"\n{'='*60}")
 
-            # Parcours en chaîne (chaque nœud a au plus 2 voisins sur la ligne)
-            path = [start]
-            prev = None
-            current = start
-            while True:
-                neighbors = [n for n in sub.neighbors(current) if n != prev]
-                if not neighbors:
-                    break
-                nxt = neighbors[0]
-                if nxt == start:
-                    # Bouclage : ligne circulaire complète
-                    path.append(nxt)
-                    break
-                path.append(nxt)
-                prev = current
-                current = nxt
-                if len(path) > len(sub.nodes) + 1:
-                    break  # sécurité anti-boucle infinie
-
-            # Chemin valide si on a traversé tous les nœuds
-            if len(set(path)) == len(sub.nodes):
-                return path
-            return None
-
-
-        def print_direction(sub, graph, ordered, label_fwd, label_bwd):
-            """Affiche les deux sens d'une ligne ordonnée."""
-            # Sens aller
-            print(f"\n  ▶ {label_fwd}")
-            for i in range(len(ordered) - 1):
-                a, b = ordered[i], ordered[i + 1]
-                if not sub.has_edge(a, b):
-                    continue
-                w = sub[a][b]["weight"]
-                print(f"    {graph.nodes[a]['name']:<35} → {graph.nodes[b]['name']:<35} {w:>4}s  ({w // 60}min {w % 60:02d}s)")
-
-            # Sens retour
-            print(f"\n  ◀ {label_bwd}")
-            for i in range(len(ordered) - 1, 0, -1):
-                a, b = ordered[i], ordered[i - 1]
-                if not sub.has_edge(a, b):
-                    continue
-                w = sub[a][b]["weight"]
-                print(f"    {graph.nodes[a]['name']:<35} → {graph.nodes[b]['name']:<35} {w:>4}s  ({w // 60}min {w % 60:02d}s)")
-
-
-        for route_id, edge_list in sorted(edges_by_route.items()):
-            line_name = route_names.get(route_id, route_id)
-
-            sub = nx.Graph()
-            seen_edges = set()
-            for u, v, w in edge_list:
-                key = (min(u, v), max(u, v))  # clé canonique non-orientée
-                if key in seen_edges:
-                    # Moyenne avec le poids déjà enregistré
-                    sub[key[0]][key[1]]["weight"] = (sub[key[0]][key[1]]["weight"] + w) // 2
-                else:
-                    seen_edges.add(key)
-                    sub.add_edge(u, v, weight=w)
-
-            print(f"\n{'='*60}")
-
-            ordered = reconstruct_ordered_path(sub)
-
-            if ordered is None:
-                print(f"  Ligne {line_name}  (structure irrégulière — affichage brut)")
-                print(f"{'='*60}")
-                for u, v, w in edge_list:
-                    print(f"  {metro_graph.nodes[u]['name']} <-> {metro_graph.nodes[v]['name']} | {w}s")
-                continue
-
-            is_circular = ordered[0] == ordered[-1]
-            start_name  = metro_graph.nodes[ordered[0]]["name"]
-            end_name    = metro_graph.nodes[ordered[-2 if is_circular else -1]]["name"]
-
-            if is_circular:
-                print(f"  Ligne {line_name}  (circulaire — {start_name})")
-            else:
-                print(f"  Ligne {line_name}  ({start_name} ↔ {end_name})")
+        if ordered is None:
+            print(f"  Ligne {line_name}  (structure irrégulière — vérifier les données)")
             print(f"{'='*60}")
+            continue
 
-            print_direction(
-                sub, metro_graph, ordered,
-                label_fwd=f"{start_name} → {end_name}",
-                label_bwd=f"{end_name} → {start_name}",
-            )
+        is_circular = ordered[0] == ordered[-1]
+        names = [metro_graph.nodes[n]["name"] for n in ordered]
 
-            import matplotlib.pyplot as plt
-            import networkx as nx
+        if is_circular:
+            print(f"  Ligne {line_name}  (circulaire, {len(ordered) - 1} stations)")
+        else:
+            print(f"  Ligne {line_name}  ({names[0]} ↔ {names[-1]}, {len(ordered)} stations)")
+        print(f"{'='*60}")
 
-            
+        # Affichage demandé : station 1 - station 2 - station 3 - ...
+        print("  " + " - ".join(names))
 
-        display_network(metro_graph)
+    # 8. Intersections entre lignes (stations de correspondance)
+    print("\n=== INTERSECTIONS ENTRE LIGNES ===")
+    intersections = find_line_intersections(metro_graph)
 
+    for (route_a, route_b), station_names in sorted(intersections.items()):
+        name_a = get_route_short_name(metro_graph, route_a)
+        name_b = get_route_short_name(metro_graph, route_b)
+        stations_str = ", ".join(sorted(set(station_names)))
+        print(f"  Ligne {name_a} ↔ Ligne {name_b} : {stations_str}")
+
+    if not intersections:
+        print("  Aucune intersection détectée — vérifier parent_station dans le GTFS")
+
+    # 9. Boucle interactive de recherche d'itinéraire
+    print("\n=== RECHERCHE D'ITINÉRAIRE ===")
+    try:
         while True:
+            start = input("\nStation de départ : ")
+            end = input("Station d'arrivée : ")
 
-            start = input(
-                "\nStation de départ : "
-            )
-
-            end = input(
-                "Station d'arrivée : "
-            )
-
-            path, duration = shortest_between_names(
-                metro_graph,
-                start,
-                end
-            )
-
-            if path is None:
-
-                print(
-                    "Aucun chemin trouvé."
-                )
-
+            result = shortest_path_by_name(metro_graph, start, end)
+            if result is None:
+                print("Aucun chemin trouvé.")
                 continue
 
-            display_route(
-                metro_graph,
-                path,
-                duration
-            )
+            duration, path = result
+            steps = format_path(metro_graph, path)
+
+            print(f"\n===== ITINÉRAIRE =====")
+            print(f"Durée totale : {duration // 60} min {duration % 60}s\n")
+
+            current_line = None
+            for step in steps:
+                line_name = get_route_short_name(metro_graph, step["line"])
+                if step.get("transfer"):
+                    print(f"  ↔ Correspondance ({step['weight']}s) → Ligne {line_name}")
+                elif line_name != current_line:
+                    print(f"\n--- Ligne {line_name} ---")
+                current_line = line_name
+                print(f"   {step['station']}")
 
     except KeyboardInterrupt:
         print("\nArrêt demandé par l'utilisateur.")

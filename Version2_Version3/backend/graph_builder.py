@@ -91,10 +91,46 @@ def parse_node_id(node_id: str) -> tuple[str, str]:
 # Construction
 # ---------------------------------------------------------------------------
 
+def resolve_physical_station(stops_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Détermine la "station physique" de chaque stop_point GTFS.
+
+    Le GTFS IDFM modélise chaque station comme :
+      - un parent_station (location_type=1, la station commerciale)
+      - plusieurs stop_points enfants (location_type=0, un par quai/voie),
+        chacun avec son propre stop_id et pointant vers parent_station.
+
+    Deux stop_points de quais différents (même station, lignes ou directions
+    différentes) ont donc des stop_id GTFS distincts. Si on groupe les
+    correspondances sur stop_id brut, on ne trouve jamais 2 nœuds à relier.
+
+    Cette fonction ajoute une colonne "physical_station" :
+      - = parent_station si renseigné
+      - sinon = stop_id lui-même (le stop est déjà son propre parent)
+
+    Fallback supplémentaire : si parent_station est vide ET qu'un autre stop
+    porte exactement le même stop_name, on les regroupe quand même par nom
+    (sécurité si parent_station est mal renseigné pour certains points).
+    """
+    df = stops_df.copy()
+
+    if "parent_station" in df.columns:
+        df["physical_station"] = df["parent_station"].fillna(df["stop_id"])
+        # Une valeur vide ('' plutôt que NaN) doit aussi retomber sur stop_id
+        empty_mask = df["physical_station"].astype(str).str.strip() == ""
+        df.loc[empty_mask, "physical_station"] = df.loc[empty_mask, "stop_id"]
+    else:
+        # Pas de colonne parent_station dans ce GTFS : fallback total sur le nom
+        print("[GRAPH] ⚠ Colonne 'parent_station' absente — regroupement par nom uniquement")
+        df["physical_station"] = df["stop_name"]
+
+    return df
+
+
 def build_nodes(graph: nx.Graph, stops_df: pd.DataFrame, stop_to_routes: dict):
     """
-    Crée un nœud par combinaison (stop_id × route_id).
-    Attributs : stop_id, route_id, name, lat, lon.
+    Crée un nœud par combinaison (physical_station × route_id).
+    Attributs : stop_id (un représentant), physical_station, route_id, name, lat, lon.
     """
     stop_index = stops_df.set_index('stop_id')
 
@@ -112,6 +148,7 @@ def build_nodes(graph: nx.Graph, stops_df: pd.DataFrame, stop_to_routes: dict):
             graph.add_node(
                 node_id,
                 stop_id=str(stop_id),
+                physical_station=str(row.get("physical_station", stop_id)),
                 route_id=str(route_id),
                 name=row['stop_name'],
                 lat=row.get('stop_lat'),
@@ -119,10 +156,19 @@ def build_nodes(graph: nx.Graph, stops_df: pd.DataFrame, stop_to_routes: dict):
             )
 
 
-def extract_edge_weights(stop_times_df: pd.DataFrame) -> dict:
+def extract_edge_weights(stop_times_df: pd.DataFrame, min_occurrences: int = 3) -> dict:
     """
     Temps de trajet moyen entre stations adjacentes, par ligne.
     Vectorisé via pandas shift().
+
+    :param min_occurrences: nombre minimal de trips empruntant une paire
+        consécutive (stop_id_u, stop_id_v) pour la garder. Les GTFS
+        contiennent des trips partiels (rebroussements en terminus,
+        services courts, dessertes spéciales) qui créent des paires
+        d'arrêts consécutifs anormales (ex: un trip qui saute un arrêt
+        intermédiaire). Ces paires n'apparaissent que rarement comparées
+        au schéma normal de la ligne — les filtrer élimine les triangles
+        et arêtes parasites tout en gardant le tracé réel de la ligne.
 
     Retourne : {(stop_id_u, stop_id_v, route_id): avg_seconds}
     """
@@ -150,23 +196,32 @@ def extract_edge_weights(stop_times_df: pd.DataFrame) -> dict:
     edges["u"] = edges[["stop_id", "next_stop_id"]].min(axis=1).astype(str)
     edges["v"] = edges[["stop_id", "next_stop_id"]].max(axis=1).astype(str)
 
-    avg = (
-        edges.groupby(["u", "v", "route_id"])["travel_time"]
-        .mean()
-        .astype(int)
-        .reset_index()
-    )
+    grouped = edges.groupby(["u", "v", "route_id"])["travel_time"]
+    avg    = grouped.mean().astype(int)
+    counts = grouped.size()
 
-    # Dédupliquer : (u,v) et (v,u) pour la même route → garder une seule arête avec la moyenne
-    seen = {}
-    for row in avg.itertuples(index=False):
+    avg_df = avg.reset_index()
+    avg_df["count"] = counts.values
+
+    # Filtrer les paires trop rares : artefacts de trips partiels/rebroussements
+    before = len(avg_df)
+    avg_df = avg_df[avg_df["count"] >= min_occurrences]
+    dropped = before - len(avg_df)
+    if dropped:
+        print(f"[GRAPH] {dropped} arêtes rares (< {min_occurrences} trips) écartées — probables rebroussements/trips partiels")
+
+    # Dédupliquer : (u,v) et (v,u) pour la même route → garder une seule arête,
+    # pondérée par le nombre d'occurrences de chaque sens
+    seen: dict[tuple, tuple[int, int]] = {}  # key -> (weighted_sum, total_count)
+    for row in avg_df.itertuples(index=False):
         key = (min(row.u, row.v), max(row.u, row.v), row.route_id)
         if key in seen:
-            seen[key] = (seen[key] + row.travel_time) // 2
+            wsum, cnt = seen[key]
+            seen[key] = (wsum + row.travel_time * row.count, cnt + row.count)
         else:
-            seen[key] = row.travel_time
+            seen[key] = (row.travel_time * row.count, row.count)
 
-    return {(u, v, r): w for (u, v, r), w in seen.items()}
+    return {(u, v, r): int(wsum / cnt) for (u, v, r), (wsum, cnt) in seen.items()}
 
 
 def build_line_edges(graph: nx.Graph, stop_times_df: pd.DataFrame):
@@ -189,18 +244,27 @@ def build_line_edges(graph: nx.Graph, stop_times_df: pd.DataFrame):
 
 def build_transfer_edges(graph: nx.Graph, transfer_time: int = DEFAULT_TRANSFER_TIME):
     """
-    Arêtes de correspondance entre nœuds de la même station physique
-    mais de lignes différentes.
-    """
-    stops_by_id: dict[str, list] = defaultdict(list)
-    for node_id, data in graph.nodes(data=True):
-        stops_by_id[data["stop_id"]].append(node_id)
+    Arêtes de correspondance entre nœuds de la même STATION PHYSIQUE
+    (parent_station GTFS, ou nom si parent_station absent) mais de lignes
+    différentes.
 
-    for node_list in stops_by_id.values():
+    C'est ce qui résout le "0 correspondances" : grouper par stop_id brut
+    ne fonctionne pas car chaque quai/voie GTFS a son propre stop_id même
+    au sein de la même station commerciale.
+    """
+    stations_by_physical: dict[str, list] = defaultdict(list)
+    for node_id, data in graph.nodes(data=True):
+        stations_by_physical[data["physical_station"]].append(node_id)
+
+    for node_list in stations_by_physical.values():
         if len(node_list) < 2:
             continue
         for i in range(len(node_list)):
             for j in range(i + 1, len(node_list)):
+                # Ne pas créer de correspondance entre deux nœuds de la même ligne
+                # (ils sont déjà reliés, ou non-adjacents — pas une vraie correspondance)
+                if graph.nodes[node_list[i]]["route_id"] == graph.nodes[node_list[j]]["route_id"]:
+                    continue
                 if not graph.has_edge(node_list[i], node_list[j]):
                     graph.add_edge(
                         node_list[i], node_list[j],
@@ -272,6 +336,10 @@ def build_networkx_graph(
     stops_df      = graph_data["stops"]
     stop_times_df = graph_data["stop_times"]
     trips_df      = graph_data["trips"]
+
+    # Résoudre la station physique (parent_station) de chaque quai GTFS,
+    # nécessaire pour que les correspondances inter-lignes soient détectées.
+    stops_df = resolve_physical_station(stops_df)
 
     trip_to_route = trips_df.set_index("trip_id")["route_id"].to_dict()
     stop_times_df = stop_times_df.copy()
@@ -346,6 +414,90 @@ def reset_all_weights(graph: nx.Graph):
 # Utilitaires de recherche et de chemin
 # ---------------------------------------------------------------------------
 
+def find_line_intersections(graph: nx.Graph) -> dict:
+    """
+    Retourne, pour chaque paire de lignes, la liste des stations physiques
+    communes (correspondances possibles).
+
+    Retourne : {(route_id_a, route_id_b): [nom_station, ...]}
+    avec route_id_a < route_id_b (ordre alphabétique, pour éviter les doublons).
+    """
+    # station physique -> ensemble des (route_id, nom) présents sur cette station
+    stations: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for node_id, data in graph.nodes(data=True):
+        stations[data["physical_station"]].add((data["route_id"], data["name"]))
+
+    intersections: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for physical_station, route_name_pairs in stations.items():
+        if len(route_name_pairs) < 2:
+            continue
+        routes = sorted(route_name_pairs)
+        for i in range(len(routes)):
+            for j in range(i + 1, len(routes)):
+                route_a, name_a = routes[i]
+                route_b, name_b = routes[j]
+                key = (route_a, route_b)
+                intersections[key].append(name_a)  # name_a == name_b en pratique
+
+    return dict(intersections)
+
+
+def get_route_short_name(graph: nx.Graph, route_id: str) -> str:
+    """Raccourci pour lire le nom court d'une ligne depuis les métadonnées du graphe."""
+    return graph.graph.get("route_names", {}).get(route_id, route_id)
+
+
+def get_ordered_stations(graph: nx.Graph, route_id: str) -> list[str] | None:
+    """
+    Retourne la séquence ordonnée des node_ids d'une ligne (un seul sens),
+    en parcourant le sous-graphe des arêtes non-transfer de cette ligne.
+
+    Méthode : parcours en chaîne depuis un terminus (nœud de degré 1).
+    Si la ligne est circulaire (tous degrés == 2), part d'un nœud arbitraire.
+    Retourne None si la structure est irrégulière (branches/données incomplètes).
+    """
+    sub = nx.Graph()
+    for u, v, data in graph.edges(data=True):
+        if not data.get("transfer") and data.get("route_id") == route_id:
+            if sub.has_edge(u, v):
+                sub[u][v]["weight"] = (sub[u][v]["weight"] + data["weight"]) // 2
+            else:
+                sub.add_edge(u, v, weight=data["weight"])
+
+    if sub.number_of_nodes() == 0:
+        return None
+
+    degrees = dict(sub.degree())
+    endpoints = [n for n, d in degrees.items() if d == 1]
+
+    if len(endpoints) == 2:
+        start = endpoints[0]
+    elif all(d == 2 for d in degrees.values()):
+        start = next(iter(sub.nodes))
+    else:
+        return None  # branches ou données incomplètes -> pas un simple chemin
+
+    path = [start]
+    prev = None
+    current = start
+    while True:
+        neighbors = [n for n in sub.neighbors(current) if n != prev]
+        if not neighbors:
+            break
+        nxt = neighbors[0]
+        path.append(nxt)
+        if nxt == start:
+            break  # ligne circulaire bouclée
+        prev = current
+        current = nxt
+        if len(path) > sub.number_of_nodes() + 1:
+            break  # garde-fou anti-boucle infinie
+
+    if len(set(path)) == sub.number_of_nodes():
+        return path
+    return None
+
+
 def find_nodes_by_station_name(graph: nx.Graph, name: str) -> list[str]:
     """Tous les node_ids dont le nom de station correspond (insensible à la casse)."""
     name_lower = name.lower()
@@ -405,16 +557,17 @@ def shortest_path_by_name(
 def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
     """
     Transforme une liste de node_ids en étapes lisibles.
-    Chaque step : {"station", "line", "stop_id", "node_id", "transfer", "weight"}
+    Chaque step : {"station", "line", "stop_id", "physical_station", "node_id", "transfer", "weight"}
     """
     steps = []
     for i, node_id in enumerate(path):
         data = graph.nodes[node_id]
         step = {
-            "station": data["name"],
-            "line":    data["route_id"],
-            "stop_id": data["stop_id"],
-            "node_id": node_id,
+            "station":          data["name"],
+            "line":             data["route_id"],
+            "stop_id":          data["stop_id"],
+            "physical_station": data.get("physical_station", data["stop_id"]),
+            "node_id":          node_id,
         }
         if i > 0:
             edge_data = graph[path[i - 1]][node_id]
