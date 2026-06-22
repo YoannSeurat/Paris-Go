@@ -11,14 +11,13 @@ from graph_builder import (
     get_or_build_graph,
     shortest_path_by_name,
     format_path,
+    display_itinerary,
     update_edge_weight,
     reset_all_weights,
     find_nodes_by_station_name,
-    get_ordered_stations,
     get_route_short_name,
     find_line_intersections,
 )
-
 
 
 # --- CONFIGURATION ---
@@ -30,9 +29,9 @@ with open(os.path.dirname(os.path.abspath(__file__)) + "\\api.env", "r") as f:
 
 TEST_STOP_ID = "STIF:StopPoint:Q:463079:"
 
-CACHE_DIR      = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data')
+CACHE_DIR       = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data')
 CACHE_META_FILE = os.path.join(CACHE_DIR, 'gtfs_meta.json')
-FILES_TO_LOAD  = ['stops.txt', 'routes.txt', 'trips.txt', 'stop_times.txt', 'transfers.txt']
+FILES_TO_LOAD   = ['stops.txt', 'routes.txt', 'trips.txt', 'stop_times.txt', 'transfers.txt']
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +139,6 @@ def download_gtfs() -> dict | None:
 def fetch_static_gtfs() -> tuple[dict | None, str | None]:
     """
     Retourne (dataframes, gtfs_last_modified).
-    gtfs_last_modified est transmis à build_networkx_graph pour le cache graphe.
     """
     ensure_cache_dir()
     remote_last_modified = get_remote_last_modified()
@@ -200,115 +198,36 @@ def fetch_realtime_departures(stop_id: str, line_id: str | None = None, debug: b
             print("  Quota dépassé (429).")
         else:
             print(f" Erreur API PRIM ({response.status_code})")
-            try:
-                siri_error = response.json()
-                deliveries = (
-                    siri_error.get("Siri", {})
-                              .get("ServiceDelivery", {})
-                              .get("StopMonitoringDelivery", [{}])
-                )
-                for d in deliveries:
-                    error_condition = d.get("ErrorCondition", {})
-                    error_text = (
-                        error_condition.get("Description", {}).get("value")
-                        or error_condition.get("OtherError", {}).get("ErrorText")
-                        or str(error_condition)
-                    )
-                    if error_text:
-                        print(f"   SIRI Erreur : {error_text}")
-            except Exception:
-                print(f"   Réponse brute : {response.text}")
-        return []
-
-    except requests.exceptions.Timeout:
-        print("  Timeout PRIM.")
-        return []
     except Exception as e:
-        print(f"  Impossible de joindre l'API PRIM: {e}")
-        return []
+        print(f" Exception lors de l'appel API PRIM : {e}")
+    return []
 
 
 def parse_siri_response(data: dict) -> list:
     results = []
     try:
         deliveries = (
-            data.get('Siri', {})
-                .get('ServiceDelivery', {})
-                .get('StopMonitoringDelivery', [])
+            data.get("Siri", {})
+                .get("ServiceDelivery", {})
+                .get("StopMonitoringDelivery", [])
         )
         for delivery in deliveries:
-            for visit in delivery.get('MonitoredStopVisit', []):
-                journey = visit.get('MonitoredVehicleJourney', {})
-                call    = journey.get('MonitoredCall', {})
-
-                line_raw   = journey.get('LineRef', {})
-                line_ref   = line_raw.get('value', '') if isinstance(line_raw, dict) else str(line_raw)
-                line_short = line_ref.split('::')[-1].rstrip(':') if '::' in line_ref else line_ref
-
-                dest_list   = journey.get('DestinationName', [])
-                destination = dest_list[0].get('value', 'Inconnu') if dest_list else 'Inconnu'
-
-                dir_list  = journey.get('DirectionName', [])
-                direction = dir_list[0].get('value', '') if dir_list else ''
-
-                stop_list = call.get('StopPointName', [])
-                stop_name = stop_list[0].get('value', '') if stop_list else ''
-
-                at_stop       = call.get('VehicleAtStop', False)
-                expected_time = call.get('ExpectedDepartureTime') or call.get('ExpectedArrivalTime')
-                aimed_time    = call.get('AimedDepartureTime')    or call.get('AimedArrivalTime')
-                dep_status    = call.get('DepartureStatus', '')
-
-                minutes_left = None
-                if expected_time:
-                    try:
-                        from datetime import timezone
-                        exp_dt = datetime.fromisoformat(expected_time.replace('Z', '+00:00'))
-                        minutes_left = max(0, int((exp_dt - datetime.now(tz=timezone.utc)).total_seconds() / 60))
-                    except Exception:
-                        pass
-
-                if aimed_time and expected_time:
-                    delay = calculate_delay(expected_time, aimed_time)
-                elif dep_status.lower() == 'ontime':
-                    delay = 0
-                else:
-                    delay = None
-
-                if expected_time:
-                    results.append({
-                        "line":          line_short,
-                        "destination":   destination,
-                        "direction":     direction,
-                        "stop_name":     stop_name,
-                        "expected_time": expected_time,
-                        "minutes_left":  minutes_left,
-                        "delay_seconds": delay,
-                        "dep_status":    dep_status,
-                        "at_stop":       at_stop,
-                        "real_time":     True,
-                    })
+            for visit in delivery.get("MonitoredStopVisit", []):
+                journey = visit.get("MonitoredVehicleJourney", {})
+                call    = journey.get("MonitoredCall", {})
+                results.append({
+                    "line":        journey.get("LineRef", {}).get("value", ""),
+                    "destination": journey.get("DestinationName", [{}])[0].get("value", ""),
+                    "expected":    call.get("ExpectedDepartureTime", call.get("ExpectedArrivalTime", "")),
+                    "aimed":       call.get("AimedDepartureTime",    call.get("AimedArrivalTime",    "")),
+                })
     except Exception as e:
-        print(f"Erreur de parsing SIRI: {e}")
+        print(f" Erreur de parsing SIRI : {e}")
     return results
 
 
-def calculate_delay(expected_time_str: str, aimed_time_str: str) -> int:
-    if not expected_time_str or not aimed_time_str:
-        return 0
-
-    def parse_iso(s):
-        return datetime.fromisoformat(s.replace('Z', '+00:00'))
-
-    try:
-        return int((parse_iso(expected_time_str) - parse_iso(aimed_time_str)).total_seconds())
-    except Exception as e:
-        print(f"  Erreur calcul retard : {e}")
-        return 0
-
-
 # ---------------------------------------------------------------------------
-# Prétraitement
+# Pré-traitement GTFS pour le graphe
 # ---------------------------------------------------------------------------
 
 def process_graph_data(gtfs_data: dict) -> dict | None:
@@ -349,14 +268,9 @@ if __name__ == "__main__":
 
     print("=== Chargement du réseau métro ===\n")
 
-    # 1. Vérification légère (HEAD request, pas de téléchargement)
-    #    pour savoir si le graphe en cache est encore valide.
     ensure_cache_dir()
     gtfs_last_modified = get_remote_last_modified()
 
-    # 2. callback appelé UNIQUEMENT si le graphe en cache est périmé/absent.
-    #    C'est ici, et seulement ici, que les CSV GTFS (stop_times ~1.3M lignes)
-    #    sont chargés ou téléchargés.
     def _load_gtfs_for_graph():
         gtfs_raw = (
             load_from_cache()
@@ -366,7 +280,6 @@ if __name__ == "__main__":
         if gtfs_raw is None:
             return None
 
-        # Sauvegarder le cache GTFS si on vient de télécharger
         if not cache_is_valid(gtfs_last_modified):
             save_to_cache(gtfs_raw)
             if gtfs_last_modified:
@@ -381,16 +294,10 @@ if __name__ == "__main__":
             return load_from_cache()
         return None
 
-    # 3. Graphe : charge directement le pickle si possible, sinon déclenche
-    #    le chargement GTFS via le callback ci-dessus.
     metro_graph = get_or_build_graph(
         gtfs_last_modified=gtfs_last_modified,
         load_gtfs_callback=_load_gtfs_for_graph,
     )
-
-    # =====================================================
-    # VÉRIFICATIONS
-    # =====================================================
 
     import networkx as nx
 
@@ -398,49 +305,41 @@ if __name__ == "__main__":
     print(f"\n[GRAPHE] {metro_graph.number_of_nodes()} nœuds | {metro_graph.number_of_edges()} arêtes")
     print(f"[GRAPHE] Connecté : {nx.is_connected(metro_graph)}")
 
-    # 2. Exemples d'arêtes (trajets + correspondances)
+    # 2. Exemples d'arêtes (travel + transfer)
     print("\n[ARÊTES] Exemples :")
     for i, (u, v, data) in enumerate(metro_graph.edges(data=True)):
-        kind   = "correspondance" if data.get("transfer") else "trajet"
-        u_name = metro_graph.nodes[u]["name"]
-        v_name = metro_graph.nodes[v]["name"]
-        u_line = metro_graph.nodes[u]["route_id"].split(":")[-1]
-        v_line = metro_graph.nodes[v]["route_id"].split(":")[-1]
-        print(f"  {u_name} (L{u_line}) <-> {v_name} (L{v_line}) | {data['weight']}s | {kind}")
+        etype  = data.get("edge_type", "?")
+        u_name = metro_graph.nodes[u]["station_name"]
+        v_name = metro_graph.nodes[v]["station_name"]
+        u_line = metro_graph.nodes[u]["line_name"]
+        v_line = metro_graph.nodes[v]["line_name"]
+        dest   = f" → {data['destination']}" if data.get("destination") else ""
+        print(f"  {u_name} (L{u_line}) <-> {v_name} (L{v_line}) | {data['weight']}s | {etype}{dest}")
         if i >= 9:
             break
 
-    # 3. Chemin le plus court entre deux stations
+    # 3. Chemin le plus court entre deux stations (affichage enrichi)
     print("\n[CHEMIN] Châtelet → Nation :")
     result = shortest_path_by_name(metro_graph, "Châtelet", "Nation")
     if result:
         duration, path = result
-        steps = format_path(metro_graph, path)
-        print(f"  Durée totale : {duration // 60} min {duration % 60}s")
-        for step in steps:
-            line = step['line'].split(':')[-1]
-            if step.get('transfer'):
-                print(f"  ↔ [correspondance {step['weight']}s] {step['station']}")
-            elif 'weight' in step:
-                print(f"  → {step['station']} (L{line}, {step['weight']}s)")
-            else:
-                print(f"  ◎ {step['station']} (L{line})")
+        display_itinerary(metro_graph, path, duration)
 
     # 4. Hubs (stations les plus connectées)
     print("\n[HUBS] Top 5 :")
     top = sorted(metro_graph.degree(), key=lambda x: x[1], reverse=True)[:5]
     for node_id, degree in top:
-        name = metro_graph.nodes[node_id]["name"]
-        line = metro_graph.nodes[node_id]["route_id"].split(":")[-1]
+        name = metro_graph.nodes[node_id]["station_name"]
+        line = metro_graph.nodes[node_id]["line_name"]
         print(f"  {name} (L{line}) — {degree} connexions")
 
     # 5. Sanity check arêtes
-    transfers = [(u, v) for u, v, d in metro_graph.edges(data=True) if d.get("transfer")]
-    lines     = [(u, v) for u, v, d in metro_graph.edges(data=True) if not d.get("transfer")]
-    print(f"\n[SANITY] {len(lines)} arêtes trajet | {len(transfers)} correspondances")
+    transfers = [(u, v) for u, v, d in metro_graph.edges(data=True) if d.get("edge_type") == "transfer"]
+    lines     = [(u, v) for u, v, d in metro_graph.edges(data=True) if d.get("edge_type") == "travel"]
+    print(f"\n[SANITY] {len(lines)} arêtes travel | {len(transfers)} arêtes transfer")
 
-    # 6. Démo update temps réel : on simule un retard sur une arête
-    print("\n[RT] Simulation d'un retard sur Châtelet → Les Halles :")
+    # 6. Démo update temps réel
+    print("\n[RT] Simulation d'un retard sur Châtelet :")
     src_nodes = find_nodes_by_station_name(metro_graph, "Châtelet")
     if src_nodes:
         u = src_nodes[0]
@@ -449,39 +348,11 @@ if __name__ == "__main__":
             v = neighbors[0]
             old_w = metro_graph[u][v]['weight']
             update_edge_weight(metro_graph, u, v, old_w + 120)
-            print(f"  {metro_graph.nodes[u]['name']} <-> {metro_graph.nodes[v]['name']} : {old_w}s → {metro_graph[u][v]['weight']}s")
+            print(f"  {metro_graph.nodes[u]['station_name']} <-> {metro_graph.nodes[v]['station_name']} : {old_w}s → {metro_graph[u][v]['weight']}s")
             reset_all_weights(metro_graph)
             print(f"  Après reset : {metro_graph[u][v]['weight']}s (valeur statique restaurée)")
 
-    # 7. Aperçu des lignes : séquence ordonnée station 1 - 2 - 3 - ...
-    print("\n=== LIGNES (séquence ordonnée des stations) ===")
-
-    all_route_ids = sorted({data["route_id"] for _, data in metro_graph.nodes(data=True)})
-
-    for route_id in all_route_ids:
-        line_name = get_route_short_name(metro_graph, route_id)
-        ordered = get_ordered_stations(metro_graph, route_id)
-
-        print(f"\n{'='*60}")
-
-        if ordered is None:
-            print(f"  Ligne {line_name}  (structure irrégulière — vérifier les données)")
-            print(f"{'='*60}")
-            continue
-
-        is_circular = ordered[0] == ordered[-1]
-        names = [metro_graph.nodes[n]["name"] for n in ordered]
-
-        if is_circular:
-            print(f"  Ligne {line_name}  (circulaire, {len(ordered) - 1} stations)")
-        else:
-            print(f"  Ligne {line_name}  ({names[0]} ↔ {names[-1]}, {len(ordered)} stations)")
-        print(f"{'='*60}")
-
-        # Affichage demandé : station 1 - station 2 - station 3 - ...
-        print("  " + " - ".join(names))
-
-    # 8. Intersections entre lignes (stations de correspondance)
+    # 7. Intersections entre lignes
     print("\n=== INTERSECTIONS ENTRE LIGNES ===")
     intersections = find_line_intersections(metro_graph)
 
@@ -494,12 +365,12 @@ if __name__ == "__main__":
     if not intersections:
         print("  Aucune intersection détectée — vérifier parent_station dans le GTFS")
 
-    # 9. Boucle interactive de recherche d'itinéraire
+    # 8. Boucle interactive de recherche d'itinéraire
     print("\n=== RECHERCHE D'ITINÉRAIRE ===")
     try:
         while True:
-            start = input("\nStation de départ : ")
-            end = input("Station d'arrivée : ")
+            start = input("\nStation de départ  : ").strip()
+            end   = input("Station d'arrivée  : ").strip()
 
             result = shortest_path_by_name(metro_graph, start, end)
             if result is None:
@@ -507,20 +378,7 @@ if __name__ == "__main__":
                 continue
 
             duration, path = result
-            steps = format_path(metro_graph, path)
-
-            print(f"\n===== ITINÉRAIRE =====")
-            print(f"Durée totale : {duration // 60} min {duration % 60}s\n")
-
-            current_line = None
-            for step in steps:
-                line_name = get_route_short_name(metro_graph, step["line"])
-                if step.get("transfer"):
-                    print(f"  ↔ Correspondance ({step['weight']}s) → Ligne {line_name}")
-                elif line_name != current_line:
-                    print(f"\n--- Ligne {line_name} ---")
-                current_line = line_name
-                print(f"   {step['station']}")
+            display_itinerary(metro_graph, path, duration)
 
     except KeyboardInterrupt:
         print("\nArrêt demandé par l'utilisateur.")
