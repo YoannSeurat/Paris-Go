@@ -1,0 +1,37 @@
+import os
+
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(BASE_DIR)
+DATA_DIR = os.path.join(PROJECT_DIR, "data")
+
+GTFS_URL = "https://eu.ftp.opendatasoft.com/stif/GTFS/IDFM-gtfs.zip"
+PRIM_STOP_MONITORING_URL = "https://prim.iledefrance-mobilites.fr/marketplace/stop-monitoring"
+
+API_ENV_PATH = os.path.join(BASE_DIR, "api.env")
+API_KEY_ENV_VAR = "IDFM_API_KEY"
+
+FILES_TO_LOAD = ["stops.txt", "routes.txt", "trips.txt", "stop_times.txt", "transfers.txt"]
+CACHE_META_FILE = os.path.join(DATA_DIR, "gtfs_meta.json")
+GRAPH_PICKLE = os.path.join(DATA_DIR, "metro_graph.pkl")
+GRAPH_META = os.path.join(DATA_DIR, "graph_meta.json")
+
+CACHE_FALLBACK_MESSAGE = "  Téléchargement échoué — utilisation du cache existant."
+DEFAULT_TRANSFER_TIME = 120
+
+TEST_STOP_ID = "STIF:StopPoint:Q:463079:"
+
+
+def load_api_key() -> str:
+    api_key = os.environ.get(API_KEY_ENV_VAR, "").strip()
+    if api_key:
+        return api_key
+
+    try:
+        with open(API_ENV_PATH, "r", encoding="utf-8") as file_handle:
+            return file_handle.readline().strip()
+    except FileNotFoundError:
+        return ""
+
+
+API_KEY = load_api_key()

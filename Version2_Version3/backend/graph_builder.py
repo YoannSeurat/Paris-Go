@@ -38,10 +38,11 @@ Cache : le graphe construit est sérialisé en pickle dans ../data/.
 Il est rechargé sans reconstruction tant que le Last-Modified GTFS n'a pas changé.
 """
 
-import os
 import json
+import os
 import pickle
 from collections import defaultdict
+from itertools import combinations, islice
 
 import networkx as nx
 import pandas as pd
@@ -264,9 +265,11 @@ def extract_directed_edge_info(
 
     edge_info = {}
     for row in result_df.itertuples(index=False):
-        key = (str(row.u), str(row.v), str(row.route_id), int(row.direction_id))
+        direction_id = 0 if row.direction_id is None else int(float(row.direction_id))
+        weight = int(float(row.weight))
+        key = (str(row.u), str(row.v), str(row.route_id), direction_id)
         edge_info[key] = {
-            "weight":      int(row.weight),
+            "weight":      weight,
             "destination": str(row.destination),
         }
 
@@ -343,19 +346,22 @@ def build_transfer_edges(graph: nx.Graph, transfer_time: int = DEFAULT_TRANSFER_
     for node_list in stations_by_physical.values():
         if len(node_list) < 2:
             continue
-        for i in range(len(node_list)):
-            for j in range(i + 1, len(node_list)):
-                ni, nj = node_list[i], node_list[j]
-                # Pas de correspondance entre deux nœuds de la même ligne
-                if graph.nodes[ni]["route_id"] == graph.nodes[nj]["route_id"]:
-                    continue
-                if not graph.has_edge(ni, nj):
-                    graph.add_edge(
-                        ni, nj,
-                        weight=transfer_time,
-                        base_weight=transfer_time,
-                        edge_type="transfer",
-                    )
+        _add_transfer_edges_for_station(graph, node_list, transfer_time)
+
+
+def _add_transfer_edges_for_station(graph: nx.Graph, node_list: list[str], transfer_time: int):
+    for ni, nj in combinations(node_list, 2):
+        # Pas de correspondance entre deux nœuds de la même ligne
+        if graph.nodes[ni]["route_id"] == graph.nodes[nj]["route_id"]:
+            continue
+        if not graph.has_edge(ni, nj):
+            graph.add_edge(
+                ni,
+                nj,
+                weight=transfer_time,
+                base_weight=transfer_time,
+                edge_type="transfer",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -506,7 +512,7 @@ def shortest_path(
     """
     path     = nx.shortest_path(graph, source=source_id, target=target_id, weight="weight")
     duration = nx.shortest_path_length(graph, source=source_id, target=target_id, weight="weight")
-    return duration, path
+    return int(duration), path
 
 
 def shortest_path_by_name(
@@ -543,6 +549,55 @@ def shortest_path_by_name(
     if best is None:
         print(f"[PATH] Aucun chemin trouvé entre '{source_name}' et '{target_name}'")
     return best
+
+
+def _enumerate_path_candidates(
+    graph: nx.Graph,
+    source_nodes: list[str],
+    target_nodes: list[str],
+    max_options: int,
+) -> list[tuple[int, list[str]]]:
+    """Collecte les meilleurs chemins candidats entre toutes les combinaisons de nœuds."""
+    candidates: list[tuple[int, list[str]]] = []
+    seen: set[tuple[str, ...]] = set()
+
+    for source_id in source_nodes:
+        for target_id in target_nodes:
+            try:
+                path_iter = nx.shortest_simple_paths(graph, source_id, target_id, weight="weight")
+            except nx.NetworkXNoPath:
+                continue
+
+            for path in islice(path_iter, max_options):
+                path_key = tuple(path)
+                if path_key in seen:
+                    continue
+                seen.add(path_key)
+                candidates.append((int(nx.path_weight(graph, path, weight="weight")), path))
+
+    candidates.sort(key=lambda item: item[0])
+    return candidates[:max_options]
+
+
+def shortest_path_options_by_name(
+    graph: nx.Graph,
+    source_name: str,
+    target_name: str,
+    max_options: int = 5,
+) -> list[tuple[int, list[str]]]:
+    """
+    Retourne plusieurs itinéraires candidats entre deux stations.
+
+    Chaque station peut correspondre à plusieurs nœuds (station × ligne).
+    Cette fonction conserve les meilleurs chemins distincts pour laisser le choix à l'utilisateur.
+    """
+    src_nodes = find_nodes_by_station_name(graph, source_name)
+    dst_nodes = find_nodes_by_station_name(graph, target_name)
+
+    if not src_nodes or not dst_nodes:
+        return []
+
+    return _enumerate_path_candidates(graph, src_nodes, dst_nodes, max_options)
 
 
 # ---------------------------------------------------------------------------
@@ -682,7 +737,7 @@ def find_line_intersections(graph: nx.Graph) -> dict:
         for i in range(len(routes)):
             for j in range(i + 1, len(routes)):
                 route_a, name_a = routes[i]
-                route_b, name_b = routes[j]
+                route_b, _ = routes[j]
                 key = (route_a, route_b)
                 intersections[key].append(name_a)
 
