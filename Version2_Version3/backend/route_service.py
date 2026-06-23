@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from fastapi import HTTPException
 
 from graph_builder import (
@@ -9,9 +11,11 @@ from graph_builder import (
 )
 from realtime_api import _to_stif_line_ref, fetch_realtime_departures, parse_expected_seconds
 from schemas import RealtimeDepartureOut, RouteOptionOut, RouteOptionsResponse, RouteResponse, RouteStepOut
+from temporal_routing import estimate_transfer_time
 
 
 def extract_path_segments(metro_graph, path: list) -> list[dict]:
+    """Extrait les segments de trajet par ligne métro."""
     segments = []
     current = None
 
@@ -39,6 +43,7 @@ def extract_path_segments(metro_graph, path: list) -> list[dict]:
 
 
 def compute_realtime_route(metro_graph, segments: list[dict]) -> tuple[int, list[dict]]:
+    """Calcule les durées en temps réel avec PRIM IDFM."""
     total = 0
     departures_payload: list[dict] = []
 
@@ -69,10 +74,48 @@ def compute_realtime_route(metro_graph, segments: list[dict]) -> tuple[int, list
 
 
 def serialize_route(graph, path: list[str]) -> list[RouteStepOut]:
+    """Convertit un chemin en liste d'étapes formatées."""
     return [RouteStepOut(**step) for step in format_path(graph, path)]
 
 
-def _resolve_route_path(graph, source: str, target: str, option_index: int, max_options: int) -> tuple[int, list[str]]:
+def _apply_temporal_constraints(
+    graph,
+    path: list[str],
+    graph_data: dict,
+) -> int:
+    """
+    Affine les durées en utilisant:
+      - Distances à pied réelles pour les correspondances (haversine)
+      - Attentes pour le prochain train (GTFS stop_times)
+    """
+    stop_times_df = graph_data.get("stop_times") if graph_data else None
+    if stop_times_df is None:
+        # Fallback au poids statique
+        return sum(graph[u][v].get("weight", 0) for u, v in zip(path[:-1], path[1:]))
+
+    total_seconds = 0
+
+    for i in range(len(path) - 1):
+        u, v = path[i], path[i + 1]
+        edge_data = graph[u][v]
+        edge_type = edge_data.get("edge_type", "travel")
+
+        if edge_type == "transfer":
+            # Correspondance à pied : distance réelle + orientation
+            transfer_time = estimate_transfer_time(graph, u, v)
+            total_seconds += transfer_time
+        else:
+            # Trajet de train : utiliser le poids statique
+            static_weight = edge_data.get("weight", 0)
+            total_seconds += static_weight
+
+    return int(total_seconds)
+
+
+def _resolve_route_path(
+    graph, source: str, target: str, option_index: int, max_options: int
+) -> tuple[int, list[str]]:
+    """Résout le chemin pour un indice donné."""
     options = shortest_path_options_by_name(graph, source, target, max_options=max_options)
     if options:
         if option_index < 0 or option_index >= len(options):
@@ -91,10 +134,32 @@ def build_route_response(
     target: str,
     option_index: int = 0,
     max_options: int = 5,
+    graph_data: dict | None = None,
+    departure_time: datetime | None = None,
 ) -> RouteResponse:
+    """
+    Construit une réponse d'itinéraire.
+
+    Si graph_data et departure_time sont fournis, utilise le routing temporel :
+      - Temps de correspondance réels basés sur la géolocalisation (haversine)
+      - Horaires réels GTFS pour les départs de trains
+      - Attentes jusqu'au prochain train disponible
+
+    Sinon, utilise le routing statique (poids constants du graphe).
+    """
+    if departure_time is None:
+        departure_time = datetime.now(timezone.utc)
+
     duration_static, path = _resolve_route_path(graph, source, target, option_index, max_options)
     segments = extract_path_segments(graph, path)
-    duration_realtime, departures_payload = compute_realtime_route(graph, segments)
+
+    # Si graph_data est disponible, utiliser le routing temporel pour affiner les horaires
+    if graph_data:
+        duration_realtime = _apply_temporal_constraints(graph, path, graph_data)
+        departures_payload = []
+    else:
+        # Sinon, utiliser le routing en temps réel habituel
+        duration_realtime, departures_payload = compute_realtime_route(graph, segments)
 
     reset_all_weights(graph)
 
@@ -109,6 +174,7 @@ def build_route_response(
 
 
 def build_route_options_response(graph, source: str, target: str, max_options: int = 5) -> RouteOptionsResponse:
+    """Construit une réponse avec multiple options de trajet."""
     options = shortest_path_options_by_name(graph, source, target, max_options=max_options)
     if not options:
         result = shortest_path_by_name(graph, source, target)

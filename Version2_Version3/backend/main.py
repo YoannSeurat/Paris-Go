@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 import networkx as nx
 from fastapi import FastAPI, HTTPException, Query
@@ -14,9 +15,10 @@ from schemas import ConnectivityResponse, EdgeOut, RealtimeDepartureOut, RouteOp
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    metro_graph, gtfs_last_modified = build_metro_graph()
+    metro_graph, gtfs_last_modified, graph_data = build_metro_graph()
     app.state.metro_graph = metro_graph
     app.state.metro_gtfs_last_modified = gtfs_last_modified
+    app.state.graph_data = graph_data
     yield
 
 
@@ -32,6 +34,7 @@ app.add_middleware(
 
 app.state.metro_graph = None
 app.state.metro_gtfs_last_modified = None
+app.state.graph_data = None
 
 
 def _ensure_graph():
@@ -98,9 +101,28 @@ def get_route(
     source: str = Query(..., description="Nom de la station de départ"),
     target: str = Query(..., description="Nom de la station d'arrivée"),
     option_index: int = Query(0, ge=0, description="Indice du trajet à sélectionner"),
+    departure_time: str | None = Query(None, description="Heure de départ (ISO 8601 UTC, ex: 2026-06-23T10:30:00Z)"),
 ) -> RouteResponse:
     graph = _ensure_graph()
-    return build_route_response(graph, source, target, option_index=option_index)
+    graph_data = getattr(app.state, "graph_data", None)
+
+    departure_dt = None
+    if departure_time:
+        try:
+            departure_dt = datetime.fromisoformat(departure_time.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            raise HTTPException(status_code=400, detail="Format departure_time invalide (ISO 8601 attendu)")
+    else:
+        departure_dt = datetime.now(timezone.utc)
+
+    return build_route_response(
+        graph,
+        source,
+        target,
+        option_index=option_index,
+        graph_data=graph_data,
+        departure_time=departure_dt,
+    )
 
 
 @app.get("/api/route/options", response_model=RouteOptionsResponse)
@@ -117,18 +139,7 @@ if __name__ == "__main__":
     print("=== Chargement du réseau métro ===\n")
 
     ensure_cache_dir()
-    metro_graph, _ = build_metro_graph()
+    metro_graph, _, _ = build_metro_graph()
 
     print(f"\n[GRAPHE] {metro_graph.number_of_nodes()} nœuds | {metro_graph.number_of_edges()} arêtes")
     print(f"[GRAPHE] Connecté : {nx.is_connected(metro_graph)}")
-
-    print("\n=== INTERSECTIONS ENTRE LIGNES ===")
-    intersections = find_line_intersections(metro_graph)
-    for (route_a, route_b), station_names in sorted(intersections.items()):
-        name_a = get_route_short_name(metro_graph, route_a)
-        name_b = get_route_short_name(metro_graph, route_b)
-        stations_str = ", ".join(sorted(set(station_names)))
-        print(f"  Ligne {name_a} ↔ Ligne {name_b} : {stations_str}")
-
-    if not intersections:
-        print("  Aucune intersection détectée — vérifier parent_station dans le GTFS")

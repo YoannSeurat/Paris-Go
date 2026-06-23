@@ -37,8 +37,11 @@ def load_cache_meta() -> dict:
     return {}
 
 
-def save_cache_meta(now):
-    meta = {"last_downloaded": now}
+def save_cache_meta(last_modified: str | None):
+    meta = {
+        "gtfs_last_modified": last_modified,
+        "cache_timestamp": datetime.now(timezone.utc).isoformat(),
+    }
     with open(CACHE_META_FILE, "w", encoding="utf-8") as file_handle:
         json.dump(meta, file_handle, indent=2)
     print(f" Métadonnées du cache sauvegardées dans {CACHE_META_FILE}")
@@ -56,7 +59,7 @@ def cache_is_valid(remote_last_modified: str | None) -> bool:
         return True
 
     meta = load_cache_meta()
-    cached_last_modified = meta.get("last_modified")
+    cached_last_modified = meta.get("gtfs_last_modified")
 
     if cached_last_modified and cached_last_modified == remote_last_modified:
         print(f" Cache GTFS à jour (Last-Modified : {cached_last_modified})")
@@ -109,11 +112,6 @@ def download_gtfs() -> dict | None:
 def fetch_static_gtfs() -> tuple[dict | None, str | None]:
     ensure_cache_dir()
     remote_last_modified = get_remote_last_modified()
-    remote_last_modified_datetime = None
-    if remote_last_modified:
-        remote_last_modified_datetime = datetime.strptime(remote_last_modified, "%a, %d %b %Y %H:%M:%S %Z").replace(
-            tzinfo=timezone.utc
-        )
 
     if cache_is_valid(remote_last_modified):
         return load_from_cache(), remote_last_modified
@@ -123,13 +121,11 @@ def fetch_static_gtfs() -> tuple[dict | None, str | None]:
         meta = load_cache_meta()
         if meta:
             print(CACHE_FALLBACK_MESSAGE)
-            return load_from_cache(), meta.get("last_modified")
+            return load_from_cache(), meta.get("gtfs_last_modified")
         return None, None
 
     save_to_cache(dataframes)
-    now = datetime.now(timezone.utc)
-    if remote_last_modified_datetime and remote_last_modified_datetime < now + timedelta(days=3):
-        save_cache_meta(now)
+    save_cache_meta(remote_last_modified)
 
     return dataframes, remote_last_modified
 
