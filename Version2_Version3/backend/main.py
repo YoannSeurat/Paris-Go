@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import Annotated
 
 import networkx as nx
 from fastapi import FastAPI, HTTPException, Query
@@ -44,7 +45,10 @@ def _ensure_graph():
     return graph
 
 
-@app.get("/api/stations", response_model=list[StationNodeOut])
+@app.get(
+    "/api/stations",
+    responses={503: {"description": "Graphe métro non initialisé"}},
+)
 def list_stations() -> list[StationNodeOut]:
     graph = _ensure_graph()
     return [
@@ -61,7 +65,10 @@ def list_stations() -> list[StationNodeOut]:
     ]
 
 
-@app.get("/api/connectivity", response_model=ConnectivityResponse)
+@app.get(
+    "/api/connectivity",
+    responses={503: {"description": "Graphe métro non initialisé"}},
+)
 def get_connectivity() -> ConnectivityResponse:
     graph = _ensure_graph()
     return ConnectivityResponse(
@@ -71,7 +78,10 @@ def get_connectivity() -> ConnectivityResponse:
     )
 
 
-@app.get("/api/edges", response_model=list[EdgeOut])
+@app.get(
+    "/api/edges",
+    responses={503: {"description": "Graphe métro non initialisé"}},
+)
 def list_edges() -> list[EdgeOut]:
     graph = _ensure_graph()
     return [
@@ -87,21 +97,33 @@ def list_edges() -> list[EdgeOut]:
     ]
 
 
-@app.get("/api/realtime/departures", response_model=list[RealtimeDepartureOut])
+@app.get(
+    "/api/realtime/departures",
+    responses={503: {"description": "Graphe métro non initialisé"}},
+)
 def get_realtime_departures(
-    stop_id: str = Query(..., description="Identifiant GTFS du quai"),
-    line_id: str | None = Query(None, description="Identifiant PRIM ou GTFS de la ligne"),
+    stop_id: Annotated[str, Query(description="Identifiant GTFS du quai")],
+    line_id: Annotated[str | None, Query(description="Identifiant PRIM ou GTFS de la ligne")] = None,
 ) -> list[RealtimeDepartureOut]:
     departures = fetch_realtime_departures(stop_id, line_id=line_id, debug=False)
     return [RealtimeDepartureOut(**departure) for departure in departures]
 
 
-@app.get("/api/route", response_model=RouteResponse)
+@app.get(
+    "/api/route",
+    responses={
+        400: {"description": "Format departure_time invalide"},
+        503: {"description": "Graphe métro non initialisé"},
+    },
+)
 def get_route(
-    source: str = Query(..., description="Nom de la station de départ"),
-    target: str = Query(..., description="Nom de la station d'arrivée"),
-    option_index: int = Query(0, ge=0, description="Indice du trajet à sélectionner"),
-    departure_time: str | None = Query(None, description="Heure de départ (ISO 8601 UTC, ex: 2026-06-23T10:30:00Z)"),
+    source: Annotated[str, Query(description="Nom de la station de départ")],
+    target: Annotated[str, Query(description="Nom de la station d'arrivée")],
+    option_index: Annotated[int, Query(ge=0, description="Indice du trajet à sélectionner")] = 0,
+    departure_time: Annotated[
+        str | None,
+        Query(description="Heure de départ (ISO 8601 UTC, ex: 2026-06-23T10:30:00Z)"),
+    ] = None,
 ) -> RouteResponse:
     graph = _ensure_graph()
     graph_data = getattr(app.state, "graph_data", None)
@@ -125,11 +147,14 @@ def get_route(
     )
 
 
-@app.get("/api/route/options", response_model=RouteOptionsResponse)
+@app.get(
+    "/api/route/options",
+    responses={503: {"description": "Graphe métro non initialisé"}},
+)
 def get_route_options(
-    source: str = Query(..., description="Nom de la station de départ"),
-    target: str = Query(..., description="Nom de la station d'arrivée"),
-    max_options: int = Query(5, ge=1, le=10, description="Nombre maximal de trajets à proposer"),
+    source: Annotated[str, Query(description="Nom de la station de départ")],
+    target: Annotated[str, Query(description="Nom de la station d'arrivée")],
+    max_options: Annotated[int, Query(ge=1, le=10, description="Nombre maximal de trajets à proposer")] = 5,
 ) -> RouteOptionsResponse:
     graph = _ensure_graph()
     return build_route_options_response(graph, source, target, max_options=max_options)

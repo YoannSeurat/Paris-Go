@@ -7,16 +7,21 @@ Moteur de routage temporel basé sur les horaires GTFS.
 - Retourne le meilleur itinéraire tenant compte des horaires réels
 """
 
+import heapq
 import math
-from datetime import datetime, timedelta, timezone
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta, timezone
 from typing import NamedTuple
 
 import networkx as nx
 import pandas as pd
 
+from graph_builder import find_nodes_by_station_name
+
 
 PEDESTRIAN_SPEED_KMH = 4.0  # km/h
 PEDESTRIAN_SPEED_MS = PEDESTRIAN_SPEED_KMH / 3.6  # m/s
+METRO_CO2E_G_PER_PASSENGER_KM = 3.8
 
 
 class JourneyLeg(NamedTuple):
@@ -69,6 +74,30 @@ def estimate_transfer_time(
 
     # Temps minimum : marche + attente minimale (supposer 30s pour trouver son chemin)
     return walking_time_sec + 30
+
+
+def compute_route_distance_km(graph: nx.Graph, path: list[str]) -> float:
+    """Estime la distance totale du trajet en km en ne comptant que les segments métro."""
+    total_distance_m = 0.0
+
+    for current_node_id, next_node_id in zip(path[:-1], path[1:]):
+        edge_data = graph[current_node_id][next_node_id]
+        if edge_data.get("edge_type", "travel") != "travel":
+            continue
+
+        current_node = graph.nodes[current_node_id]
+        next_node = graph.nodes[next_node_id]
+        current_lat = current_node.get("lat")
+        current_lon = current_node.get("lon")
+        next_lat = next_node.get("lat")
+        next_lon = next_node.get("lon")
+
+        if None in (current_lat, current_lon, next_lat, next_lon):
+            continue
+
+        total_distance_m += haversine_distance(float(current_lat), float(current_lon), float(next_lat), float(next_lon))
+
+    return round(total_distance_m / 1000.0, 3)
 
 
 def get_next_departures_for_segment(
@@ -313,4 +342,349 @@ def temporal_shortest_path(
                 current_time += timedelta(seconds=static_weight)
 
     return int(total_seconds), path, legs
+
+
+def _parse_gtfs_time_to_seconds(value: object) -> int | None:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+
+    try:
+        hour, minute, second = map(int, str(value).split(":"))
+    except ValueError:
+        return None
+
+    return hour * 3600 + minute * 60 + second
+
+
+def _service_datetime(service_date: date, seconds: int) -> datetime:
+    return datetime.combine(service_date, time.min, tzinfo=timezone.utc) + timedelta(seconds=seconds)
+
+
+def _weekday_column(service_date: date) -> str:
+    return ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][service_date.weekday()]
+
+
+def get_active_service_ids(graph_data: dict, service_date: date) -> set[str]:
+    trips_df = graph_data.get("trips")
+    if trips_df is None or trips_df.empty or "service_id" not in trips_df.columns:
+        return set()
+
+    base_service_ids = set(trips_df["service_id"].dropna().astype(str).unique())
+    active_service_ids = set(base_service_ids)
+
+    calendar_df = graph_data.get("calendar")
+    if calendar_df is not None and not calendar_df.empty:
+        ymd = int(service_date.strftime("%Y%m%d"))
+        weekday_column = _weekday_column(service_date)
+        calendar_filtered = calendar_df.copy()
+        calendar_filtered["service_id"] = calendar_filtered["service_id"].astype(str)
+        calendar_filtered = calendar_filtered[
+            (calendar_filtered["start_date"].astype(int) <= ymd)
+            & (calendar_filtered["end_date"].astype(int) >= ymd)
+            & (calendar_filtered[weekday_column].astype(int) == 1)
+        ]
+        active_service_ids = set(calendar_filtered["service_id"].astype(str).unique())
+
+    calendar_dates_df = graph_data.get("calendar_dates")
+    if calendar_dates_df is not None and not calendar_dates_df.empty:
+        ymd = int(service_date.strftime("%Y%m%d"))
+        calendar_dates_filtered = calendar_dates_df.copy()
+        calendar_dates_filtered["service_id"] = calendar_dates_filtered["service_id"].astype(str)
+        calendar_dates_filtered = calendar_dates_filtered[calendar_dates_filtered["date"].astype(int) == ymd]
+        added = set(calendar_dates_filtered[calendar_dates_filtered["exception_type"].astype(int) == 1]["service_id"].astype(str))
+        removed = set(calendar_dates_filtered[calendar_dates_filtered["exception_type"].astype(int) == 2]["service_id"].astype(str))
+        if active_service_ids:
+            active_service_ids |= added
+            active_service_ids -= removed
+        else:
+            active_service_ids = (base_service_ids | added) - removed
+
+    return active_service_ids or base_service_ids
+
+
+def _build_segment_schedule_index(graph_data: dict) -> dict[tuple[str, str, str], list[dict]]:
+    cached_index = graph_data.get("_segment_schedule_index")
+    if cached_index is not None:
+        return cached_index
+
+    trips_df = graph_data.get("trips")
+    stop_times_df = graph_data.get("stop_times")
+    if trips_df is None or stop_times_df is None or trips_df.empty or stop_times_df.empty:
+        graph_data["_segment_schedule_index"] = {}
+        return graph_data["_segment_schedule_index"]
+
+    trip_meta = trips_df[["trip_id", "route_id", "service_id"]].copy()
+    if "direction_id" in trips_df.columns:
+        trip_meta["direction_id"] = trips_df["direction_id"]
+    else:
+        trip_meta["direction_id"] = 0
+
+    schedule = stop_times_df.copy()
+    schedule = schedule.merge(trip_meta, on="trip_id", how="left")
+    schedule = schedule.sort_values(["trip_id", "stop_sequence"]).copy()
+    schedule["next_stop_id"] = schedule.groupby("trip_id")["stop_id"].shift(-1)
+    schedule["next_departure_time"] = schedule.groupby("trip_id")["departure_time"].shift(-1)
+    schedule["next_arrival_time"] = schedule.groupby("trip_id")["arrival_time"].shift(-1)
+
+    schedule = schedule[
+        schedule["next_stop_id"].notna()
+        & schedule["route_id"].notna()
+        & schedule["service_id"].notna()
+    ].copy()
+
+    schedule["departure_seconds"] = schedule["departure_time"].apply(_parse_gtfs_time_to_seconds)
+    schedule["arrival_seconds"] = schedule["next_arrival_time"].apply(_parse_gtfs_time_to_seconds)
+    schedule = schedule[
+        schedule["departure_seconds"].notna()
+        & schedule["arrival_seconds"].notna()
+    ].copy()
+
+    schedule["departure_seconds"] = schedule["departure_seconds"].astype(int)
+    schedule["arrival_seconds"] = schedule["arrival_seconds"].astype(int)
+    schedule["route_id"] = schedule["route_id"].astype(str)
+    schedule["service_id"] = schedule["service_id"].astype(str)
+    schedule["stop_id"] = schedule["stop_id"].astype(str)
+    schedule["next_stop_id"] = schedule["next_stop_id"].astype(str)
+
+    index: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    for row in schedule.itertuples(index=False):
+        key = (row.stop_id, row.next_stop_id, row.route_id)
+        index[key].append(
+            {
+                "trip_id": str(row.trip_id),
+                "service_id": str(row.service_id),
+                "direction_id": int(getattr(row, "direction_id", 0) or 0),
+                "departure_seconds": int(row.departure_seconds),
+                "arrival_seconds": int(row.arrival_seconds),
+                "travel_seconds": int(row.arrival_seconds - row.departure_seconds),
+            }
+        )
+
+    for key in index:
+        index[key].sort(key=lambda item: (item["departure_seconds"], item["arrival_seconds"], item["trip_id"]))
+
+    graph_data["_segment_schedule_index"] = dict(index)
+    return graph_data["_segment_schedule_index"]
+
+
+def _find_next_scheduled_leg_impl(
+    graph_data: dict,
+    from_stop_id: str,
+    to_stop_id: str,
+    route_id: str,
+    current_time: datetime,
+) -> dict | None:
+    schedule_index = _build_segment_schedule_index(graph_data)
+    candidates = schedule_index.get((str(from_stop_id), str(to_stop_id), str(route_id)), [])
+    if not candidates:
+        return None
+
+    search_dates = [current_time.date() + timedelta(days=offset) for offset in range(0, 4)]
+    best_choice: dict | None = None
+
+    for service_date in search_dates:
+        candidate_choice = _select_leg_for_service_date(graph_data, candidates, service_date, current_time)
+        if candidate_choice is not None and (
+            best_choice is None or candidate_choice["departure_time"] < best_choice["departure_time"]
+        ):
+            best_choice = candidate_choice
+
+    return best_choice
+
+
+def _select_leg_for_service_date(
+    graph_data: dict,
+    candidates: list[dict],
+    service_date: date,
+    current_time: datetime,
+) -> dict | None:
+    active_service_ids = get_active_service_ids(graph_data, service_date)
+    best_choice: dict | None = None
+
+    for candidate in candidates:
+        if active_service_ids and candidate["service_id"] not in active_service_ids:
+            continue
+
+        departure_dt = _service_datetime(service_date, candidate["departure_seconds"])
+        if departure_dt < current_time:
+            continue
+
+        arrival_dt = _service_datetime(service_date, candidate["arrival_seconds"])
+        if arrival_dt < departure_dt:
+            arrival_dt += timedelta(days=1)
+
+        choice = {
+            "trip_id": candidate["trip_id"],
+            "service_id": candidate["service_id"],
+            "direction_id": candidate["direction_id"],
+            "departure_time": departure_dt,
+            "arrival_time": arrival_dt,
+            "wait_time_seconds": int((departure_dt - current_time).total_seconds()),
+            "travel_time_seconds": int((arrival_dt - departure_dt).total_seconds()),
+        }
+
+        if best_choice is None or choice["departure_time"] < best_choice["departure_time"]:
+            best_choice = choice
+
+    return best_choice
+
+
+def _find_next_scheduled_leg(
+    graph_data: dict,
+    from_stop_id: str,
+    to_stop_id: str,
+    route_id: str,
+    current_time: datetime,
+) -> dict | None:
+    return _find_next_scheduled_leg_impl(graph_data, from_stop_id, to_stop_id, route_id, current_time)
+
+
+def _reconstruct_temporal_path(
+    current_node: str,
+    departure_time: datetime,
+    previous_nodes: dict[str, str | None],
+    previous_legs: dict[str, JourneyLeg | None],
+) -> tuple[int, list[str], list[JourneyLeg]]:
+    path_nodes: list[str] = []
+    legs: list[JourneyLeg] = []
+    node_cursor: str | None = current_node
+
+    while node_cursor is not None:
+        path_nodes.append(node_cursor)
+        leg = previous_legs.get(node_cursor)
+        if leg is not None:
+            legs.append(leg)
+        node_cursor = previous_nodes.get(node_cursor)
+
+    path_nodes.reverse()
+    legs.reverse()
+    total_seconds = int((legs[-1].arrival_time - departure_time).total_seconds()) if legs else 0
+    return total_seconds, path_nodes, legs
+
+
+def _search_temporal_path_from_source(
+    graph: nx.Graph,
+    graph_data: dict,
+    source_node: str,
+    target_nodes: set[str],
+    departure_time: datetime,
+) -> tuple[int, list[str], list[JourneyLeg]] | None:
+    arrival_times: dict[str, datetime] = {source_node: departure_time}
+    previous_nodes: dict[str, str | None] = {source_node: None}
+    previous_legs: dict[str, JourneyLeg | None] = {source_node: None}
+    frontier: list[tuple[datetime, str]] = [(departure_time, source_node)]
+
+    while frontier:
+        current_time, current_node = heapq.heappop(frontier)
+        if current_time != arrival_times.get(current_node):
+            continue
+
+        if current_node in target_nodes:
+            return _reconstruct_temporal_path(current_node, departure_time, previous_nodes, previous_legs)
+
+        for neighbor in graph.neighbors(current_node):
+            arrival_time, leg = _build_temporal_transition(graph, graph_data, current_node, neighbor, current_time)
+
+            if arrival_time >= arrival_times.get(neighbor, datetime.max.replace(tzinfo=timezone.utc)):
+                continue
+
+            arrival_times[neighbor] = arrival_time
+            previous_nodes[neighbor] = current_node
+            previous_legs[neighbor] = leg
+            heapq.heappush(frontier, (arrival_time, neighbor))
+
+    return None
+
+
+def _build_temporal_transition(
+    graph: nx.Graph,
+    graph_data: dict,
+    current_node: str,
+    neighbor: str,
+    current_time: datetime,
+) -> tuple[datetime, JourneyLeg]:
+    edge_data = graph[current_node][neighbor]
+    edge_type = edge_data.get("edge_type", "travel")
+
+    if edge_type == "transfer":
+        travel_seconds = int(edge_data.get("weight", 0) or 0)
+        arrival_time = current_time + timedelta(seconds=travel_seconds)
+        leg = JourneyLeg(
+            departure_time=current_time,
+            arrival_time=arrival_time,
+            wait_time_seconds=0,
+            travel_time_seconds=travel_seconds,
+            line_id=str(graph.nodes[current_node].get("route_id", "")),
+            stop_id_from=str(graph.nodes[current_node].get("stop_id", "")),
+            stop_id_to=str(graph.nodes[neighbor].get("stop_id", "")),
+        )
+        return arrival_time, leg
+
+    from_data = graph.nodes[current_node]
+    to_data = graph.nodes[neighbor]
+    route_id = str(edge_data.get("route_id") or from_data.get("route_id") or "")
+    scheduled_leg = _find_next_scheduled_leg_impl(
+        graph_data,
+        str(from_data.get("stop_id", "")),
+        str(to_data.get("stop_id", "")),
+        route_id,
+        current_time,
+    )
+
+    if scheduled_leg is None:
+        static_weight = int(edge_data.get("weight", 0) or 0)
+        arrival_time = current_time + timedelta(seconds=static_weight)
+        leg = JourneyLeg(
+            departure_time=current_time,
+            arrival_time=arrival_time,
+            wait_time_seconds=0,
+            travel_time_seconds=static_weight,
+            line_id=route_id,
+            stop_id_from=str(from_data.get("stop_id", "")),
+            stop_id_to=str(to_data.get("stop_id", "")),
+        )
+        return arrival_time, leg
+
+    arrival_time = scheduled_leg["arrival_time"]
+    leg = JourneyLeg(
+        departure_time=scheduled_leg["departure_time"],
+        arrival_time=arrival_time,
+        wait_time_seconds=scheduled_leg["wait_time_seconds"],
+        travel_time_seconds=scheduled_leg["travel_time_seconds"],
+        line_id=route_id,
+        stop_id_from=str(from_data.get("stop_id", "")),
+        stop_id_to=str(to_data.get("stop_id", "")),
+    )
+    return arrival_time, leg
+
+
+def temporal_shortest_path_by_name(
+    graph: nx.Graph,
+    graph_data: dict,
+    source_name: str,
+    target_name: str,
+    departure_time: datetime,
+) -> tuple[int, list[str], list[JourneyLeg]] | None:
+    source_nodes = find_nodes_by_station_name(graph, source_name)
+    target_nodes = set(find_nodes_by_station_name(graph, target_name))
+    if not source_nodes or not target_nodes:
+        return None
+
+    best_result: tuple[int, list[str], list[JourneyLeg]] | None = None
+
+    for source_node in source_nodes:
+        candidate_result = _search_temporal_path_from_source(
+            graph,
+            graph_data,
+            source_node,
+            target_nodes,
+            departure_time,
+        )
+        if candidate_result is None:
+            continue
+
+        if best_result is None or candidate_result[0] < best_result[0]:
+            best_result = candidate_result
+
+    return best_result
 

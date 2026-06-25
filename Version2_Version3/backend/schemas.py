@@ -44,6 +44,8 @@ class RouteResponse(BaseModel):
     target: str
     duration_static: int
     duration_realtime: int
+    distance_km: float
+    co2e_g: float
     path: list[RouteStepOut]
     realtime_departures: list[RealtimeDepartureOut]
 
@@ -51,6 +53,8 @@ class RouteResponse(BaseModel):
 class RouteOptionOut(BaseModel):
     option_index: int
     duration_static: int
+    distance_km: float
+    co2e_g: float
     path: list[RouteStepOut]
 
 

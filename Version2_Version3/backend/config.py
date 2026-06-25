@@ -12,6 +12,7 @@ API_ENV_PATH = os.path.join(BASE_DIR, "api.env")
 API_KEY_ENV_VAR = "IDFM_API_KEY"
 
 FILES_TO_LOAD = ["stops.txt", "routes.txt", "trips.txt", "stop_times.txt", "transfers.txt"]
+OPTIONAL_FILES_TO_LOAD = ["calendar.txt", "calendar_dates.txt"]
 CACHE_META_FILE = os.path.join(DATA_DIR, "gtfs_meta.json")
 GRAPH_PICKLE = os.path.join(DATA_DIR, "metro_graph.pkl")
 GRAPH_META = os.path.join(DATA_DIR, "graph_meta.json")

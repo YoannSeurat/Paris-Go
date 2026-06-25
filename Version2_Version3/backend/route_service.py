@@ -11,7 +11,7 @@ from graph_builder import (
 )
 from realtime_api import _to_stif_line_ref, fetch_realtime_departures, parse_expected_seconds
 from schemas import RealtimeDepartureOut, RouteOptionOut, RouteOptionsResponse, RouteResponse, RouteStepOut
-from temporal_routing import estimate_transfer_time
+from temporal_routing import METRO_CO2E_G_PER_PASSENGER_KM, compute_route_distance_km, estimate_transfer_time, temporal_shortest_path_by_name
 
 
 def extract_path_segments(metro_graph, path: list) -> list[dict]:
@@ -76,6 +76,13 @@ def compute_realtime_route(metro_graph, segments: list[dict]) -> tuple[int, list
 def serialize_route(graph, path: list[str]) -> list[RouteStepOut]:
     """Convertit un chemin en liste d'étapes formatées."""
     return [RouteStepOut(**step) for step in format_path(graph, path)]
+
+
+def compute_route_impact(graph, path: list[str]) -> tuple[float, float]:
+    """Retourne la distance en km et le CO2e en grammes pour un trajet métro."""
+    distance_km = compute_route_distance_km(graph, path)
+    co2e_g = round(distance_km * METRO_CO2E_G_PER_PASSENGER_KM, 1)
+    return distance_km, co2e_g
 
 
 def _apply_temporal_constraints(
@@ -147,16 +154,20 @@ def build_route_response(
 
     Sinon, utilise le routing statique (poids constants du graphe).
     """
-    if departure_time is None:
-        departure_time = datetime.now(timezone.utc)
-
     duration_static, path = _resolve_route_path(graph, source, target, option_index, max_options)
     segments = extract_path_segments(graph, path)
+    distance_km, co2e_g = compute_route_impact(graph, path)
 
-    # Si graph_data est disponible, utiliser le routing temporel pour affiner les horaires
-    if graph_data:
-        duration_realtime = _apply_temporal_constraints(graph, path, graph_data)
-        departures_payload = []
+    # Si graph_data est disponible, utiliser le routage temporel réel pour recalculer le meilleur chemin
+    if graph_data and departure_time is not None:
+        temporal_result = temporal_shortest_path_by_name(graph, graph_data, source, target, departure_time)
+        if temporal_result is not None:
+            duration_realtime, path, _legs = temporal_result
+            duration_static = sum(graph[u][v].get("weight", 0) for u, v in zip(path[:-1], path[1:]))
+            distance_km, co2e_g = compute_route_impact(graph, path)
+            departures_payload = []
+        else:
+            duration_realtime, departures_payload = compute_realtime_route(graph, segments)
     else:
         # Sinon, utiliser le routing en temps réel habituel
         duration_realtime, departures_payload = compute_realtime_route(graph, segments)
@@ -168,6 +179,8 @@ def build_route_response(
         target=target,
         duration_static=duration_static,
         duration_realtime=duration_realtime,
+        distance_km=distance_km,
+        co2e_g=co2e_g,
         path=serialize_route(graph, path),
         realtime_departures=[RealtimeDepartureOut(**departure) for departure in departures_payload],
     )
@@ -189,6 +202,8 @@ def build_route_options_response(graph, source: str, target: str, max_options: i
             RouteOptionOut(
                 option_index=index,
                 duration_static=duration_static,
+                distance_km=compute_route_impact(graph, path)[0],
+                co2e_g=compute_route_impact(graph, path)[1],
                 path=serialize_route(graph, path),
             )
             for index, (duration_static, path) in enumerate(options)

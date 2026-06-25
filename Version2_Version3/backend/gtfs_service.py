@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import requests
 
-from config import CACHE_FALLBACK_MESSAGE, CACHE_META_FILE, DATA_DIR, FILES_TO_LOAD, GTFS_URL
+from config import CACHE_FALLBACK_MESSAGE, CACHE_META_FILE, DATA_DIR, FILES_TO_LOAD, GTFS_URL, OPTIONAL_FILES_TO_LOAD
 
 
 def ensure_cache_dir():
@@ -72,8 +72,10 @@ def cache_is_valid(remote_last_modified: str | None) -> bool:
 def load_from_cache() -> dict:
     print(" Chargement des données depuis le cache local...")
     dataframes = {}
-    for file_name in FILES_TO_LOAD:
+    for file_name in FILES_TO_LOAD + OPTIONAL_FILES_TO_LOAD:
         csv_path = os.path.join(DATA_DIR, file_name.replace(".txt", ".csv"))
+        if not os.path.exists(csv_path):
+            continue
         df = pd.read_csv(csv_path, low_memory=False)
         key = file_name.replace(".txt", "")
         dataframes[key] = df
@@ -97,8 +99,9 @@ def download_gtfs() -> dict | None:
         with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
             print(" Extraction des fichiers...")
             dataframes = {}
+            wanted_files = set(FILES_TO_LOAD + OPTIONAL_FILES_TO_LOAD)
             for file_name in archive.namelist():
-                if any(file_name.endswith(file_suffix) for file_suffix in FILES_TO_LOAD):
+                if any(file_name.endswith(file_suffix) for file_suffix in wanted_files):
                     df = pd.read_csv(archive.open(file_name), low_memory=False)
                     key = file_name.replace(".txt", "")
                     dataframes[key] = df
@@ -138,6 +141,8 @@ def process_graph_data(gtfs_data: dict) -> dict | None:
     routes = gtfs_data["routes"]
     stop_times = gtfs_data["stop_times"]
     trips = gtfs_data["trips"]
+    calendar = gtfs_data.get("calendar")
+    calendar_dates = gtfs_data.get("calendar_dates")
 
     metro_routes = routes[routes["route_type"] == 1]
     metro_route_ids = set(metro_routes["route_id"])
@@ -157,4 +162,6 @@ def process_graph_data(gtfs_data: dict) -> dict | None:
         "routes": metro_routes,
         "trips": metro_trips,
         "stop_times": metro_stop_times,
+        "calendar": calendar,
+        "calendar_dates": calendar_dates,
     }
