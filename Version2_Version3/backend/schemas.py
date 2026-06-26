@@ -26,6 +26,8 @@ class RouteStepOut(BaseModel):
     route_id: str
     stop_id: str
     node_id: str
+    lat: float | None = None
+    lon: float | None = None
     edge_type: str | None = None
     weight: int | None = None
     destination: str | None = None

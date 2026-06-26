@@ -154,9 +154,12 @@ def build_route_response(
 
     Sinon, utilise le routing statique (poids constants du graphe).
     """
-    duration_static, path = _resolve_route_path(graph, source, target, option_index, max_options)
-    segments = extract_path_segments(graph, path)
-    distance_km, co2e_g = compute_route_impact(graph, path)
+    path = None
+    duration_static = 0
+    duration_realtime = 0
+    distance_km = 0.0
+    co2e_g = 0.0
+    departures_payload = []
 
     # Si graph_data est disponible, utiliser le routage temporel réel pour recalculer le meilleur chemin
     if graph_data and departure_time is not None:
@@ -166,10 +169,12 @@ def build_route_response(
             duration_static = sum(graph[u][v].get("weight", 0) for u, v in zip(path[:-1], path[1:]))
             distance_km, co2e_g = compute_route_impact(graph, path)
             departures_payload = []
-        else:
-            duration_realtime, departures_payload = compute_realtime_route(graph, segments)
-    else:
-        # Sinon, utiliser le routing en temps réel habituel
+
+    if path is None:
+        # Fallback ou routing statique de base
+        duration_static, path = _resolve_route_path(graph, source, target, option_index, max_options)
+        segments = extract_path_segments(graph, path)
+        distance_km, co2e_g = compute_route_impact(graph, path)
         duration_realtime, departures_payload = compute_realtime_route(graph, segments)
 
     reset_all_weights(graph)
