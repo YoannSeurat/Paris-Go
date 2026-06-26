@@ -8,7 +8,7 @@ import {
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
-const API_BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? "http://localhost:8000";
+const API_BASE = "http://localhost:8000";
 const TILE_SIZE = 256;
 
 // ─── Line colors (RATP / SNCF official) ──────────────────────────────────────
@@ -30,11 +30,6 @@ const LINE_COLORS: Record<string, { bg: string; text: string }> = {
   "12": { bg: "#00814F", text: "#ffffff" },
   "13": { bg: "#98D4E2", text: "#1a1a1a" },
   "14": { bg: "#662483", text: "#ffffff" },
-  "A":  { bg: "#E2001A", text: "#ffffff" },
-  "B":  { bg: "#5190CC", text: "#ffffff" },
-  "C":  { bg: "#FFCE00", text: "#1a1a1a" },
-  "D":  { bg: "#00814F", text: "#ffffff" },
-  "E":  { bg: "#B15CD1", text: "#ffffff" },
 };
 
 function lineKey(line: string) {

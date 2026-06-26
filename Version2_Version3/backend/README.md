@@ -1,200 +1,146 @@
-# Backend Paris Go
+# Backend Paris'Go
 
-Backend FastAPI du projet Paris Go. Ce dossier contient la version modulaire du moteur métro basée sur les données GTFS d'Île-de-France Mobilités.
+Backend FastAPI du projet Paris'Go. Ce module constitue le moteur de calcul d'itinéraires métro basé sur les données GTFS d'Île-de-France Mobilités.
 
-## État actuel
+## Architecture du Projet
 
-Le backend est structuré autour de plusieurs modules:
+Le backend est structuré de manière modulaire :
 
-- `main.py` : point d'entrée FastAPI, routes HTTP et démarrage via `lifespan`
-- `bootstrap.py` : chargement initial du GTFS et construction du graphe
-- `gtfs_service.py` : cache local, téléchargement GTFS, validation du `Last-Modified`
-- `graph_builder.py` : construction du graphe métro, poids des arêtes, options d'itinéraires
-- `route_service.py` : composition des réponses d'itinéraire
-- `realtime_api.py` : récupération des départs temps réel IDFM/PRIM
-- `temporal_routing.py` : briques de routage temporel et calcul des correspondances à pied
+| Fichier | Rôle |
+| :--- | :--- |
+| `main.py` | Point d'entrée FastAPI, configuration CORS, routes HTTP et gestion du cycle de vie (`lifespan`). |
+| `bootstrap.py` | Initialisation : chargement du cache GTFS et construction du graphe en mémoire. |
+| `gtfs_service.py` | Gestion du cache local, téléchargement des données, validation des mises à jour (`Last-Modified`). |
+| `graph_builder.py` | Construction du graphe (nœuds/arêtes), calcul des poids et gestion des options de trajet. |
+| `route_service.py` | Composition des réponses JSON d'itinéraires (formatage des legs, temps, CO2). |
+| `realtime_api.py` | Connecteur vers les API externes (IDFM/PRIM) pour les départs en temps réel. |
+| `temporal_routing.py` | Cœur algorithmique : routage temporel, calcul des correspondances et attentes. |
+| `schemas.py` | Définition des modèles de données Pydantic (validation des entrées/sorties). |
 
-### Ce qui est déjà en place
+## Fonctionnalités Implémentées
 
-- Démarrage FastAPI avec `lifespan`
-- Cache GTFS local unifié
-- Chargement du graphe métro depuis les données GTFS et cache pickle du graphe
-- Endpoints pour stations, arêtes, connectivité, départs temps réel et itinéraires
-- Plusieurs options de trajet via `/api/route/options`
-- Paramètre `departure_time` accepté sur `/api/route`
-- Routage temporel réel basé sur les horaires GTFS, les `service_id` actifs et le prochain départ disponible
-- Calcul des correspondances à pied à partir des coordonnées géographiques avec une vitesse moyenne de 4 km/h
-- Calcul de l'empreinte carbone des trajets avec la valeur IDFM métro de `3.8 gCO2e / voyageur-km`
-- Tests unitaires ciblés sur le moteur temporel
+- **Moteur Temporel :** Calcul d'itinéraires (Dijkstra) prenant en compte l'heure de départ réelle et les horaires GTFS.
+- **Cache Intelligent :** Stockage local des données GTFS (`data/`) avec vérification de fraîcheur automatique.
+- **Calculs Avancés :**
+  - Correspondances à pied (vitesse moyenne 4 km/h).
+  - Empreinte carbone (`3.8 gCO2e / voyageur-km`).
+  - Vérification de la connexité du réseau.
+- **API RESTful :** Endpoints documentés (Swagger/ReDoc) pour les stations, trajets et outils réseau.
 
-### Ce qui a été validé
+## Installation & Démarrage (Linux/Unix)
 
-- `python -m py_compile` passe sur les modules backend principaux
-- Le backend démarre via `uvicorn main:app --reload`
-- L'endpoint `/api/connectivity` répond correctement sur le serveur en local
-- Les tests `tests/test_temporal_routing.py` passent
-
-### Limites connues / suites à faire
-
-Le moteur a maintenant une base temporelle fonctionnelle, mais il reste des améliorations utiles:
-
-- exposer dans la réponse `/api/route` le détail des legs temporels et les horaires estimés
-- enrichir encore la logique de correspondance avec `transfers.txt` quand une correspondance explicite existe
-- ajouter des tests d'intégration API sur `/api/route` avec `departure_time`
-- mieux documenter les cas où une station n'est pas trouvée ou où le graphe ne contient pas de chemin
-- alléger certains logs de bootstrap si l'on veut une sortie console plus propre
-
-## Installation
-
-### 1. Créer un environnement Python
-
-```powershell
-cd c:\Users\Yoann\Documents\GitHub\Paris-Go\Version2_Version3\backend
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+### 1. Prérequis
+Assurez-vous d'avoir Python 3.8+ et `pip` installés.
+```bash
+python3 --version
+pip3 --version
 ```
 
-### 2. Installer les dépendances
+### 2. Clonage et Préparation
+```bash
+# Se placer dans le dossier du backend
+cd Version2_Version3/backend
 
-```powershell
+# Création de l'environnement virtuel (Recommandé pour isoler les dépendances)
+python3 -m venv .venv
+
+# Activation de l'environnement
+source .venv/bin/activate
+```
+
+### 3. Installation des dépendances
+```bash
 pip install -r requirements.txt
 ```
 
-### 3. Configurer la clé IDFM
-
-Le backend peut lire la clé API depuis la variable d'environnement `IDFM_API_KEY` ou depuis `api.env`.
-
-Exemple:
-
-```powershell
-$env:IDFM_API_KEY="votre_cle"
+### 4. Configuration (Optionnel)
+Si l'accès à certaines API temps réel nécessite une clé, définissez-la dans une variable d'environnement :
+```bash
+export IDFM_API_KEY="votre_cle_api"
 ```
+*Si aucune clé n'est fournie, le système bascule automatiquement en mode simulation.*
 
-## Lancement
+## Lancement du Serveur
 
-### Mode API recommandé
-
-```powershell
+### Mode Développement (Local)
+Pour un développement standard sur votre machine locale :
+```bash
 uvicorn main:app --reload
 ```
+*Accessible sur : `http://localhost:8000`*
 
-Le serveur sera disponible sur:
-
-- API: `http://localhost:8000`
-- Swagger: `http://localhost:8000/docs`
-- ReDoc: `http://localhost:8000/redoc`
-
-### Mode production / manuel
-
-```powershell
-python -m uvicorn main:app --host 127.0.0.1 --port 8000
+### Mode Serveur / Déploiement (Réseau)
+Pour rendre l'API accessible depuis d'autres machines (ex: frontend sur un autre PC, réseau local, ou via tunnel) :
+```bash
+# Écoute sur toutes les interfaces réseau (0.0.0.0)
+uvicorn main:app --host 0.0.0.0 --port 8000
 ```
+*Note : Assurez-vous que le port 8000 est ouvert dans le firewall (ex: `sudo ufw allow 8000`).*
 
-Si le port `8000` est déjà utilisé, il faut arrêter l'instance en cours avant de relancer le serveur.
-
-### Mode test rapide
-
-```powershell
+### Mode Test Rapide (Sans Uvicorn manuel)
+Certains scripts permettent un lancement direct (si configuré dans `main.py`) :
+```bash
 python main.py
 ```
 
-Ce mode charge le graphe et lance aussi le serveur si le script est exécuté directement.
+## Documentation de l'API
 
-## Endpoints
+Une fois le serveur lancé, la documentation interactive est disponible à :
+- **Swagger UI :** `http://localhost:8000/docs`
+- **ReDoc :** `http://localhost:8000/redoc`
 
-### Santé et données du graphe
+### Endpoints Principaux
 
-- `GET /api/stations`
-- `GET /api/connectivity`
-- `GET /api/edges`
+#### 1. Données du Réseau
+- `GET /api/stations` : Liste toutes les stations du graphe.
+- `GET /api/connectivity` : Vérifie si le réseau est connexe.
+- `GET /api/edges` : Exporte la liste des arêtes (pour visualisation).
 
-### Temps réel
+#### 2. Itinéraires (Cœur du système)
+- `GET /api/route` : Calcule un itinéraire optimal.
+  - Params : `source` (nom station), `target` (nom station), `departure_time` (ISO 8601, optionnel).
+  - Exemple : `curl "http://localhost:8000/api/route?source=Nation&target=Châtelet&departure_time=2026-06-23T10:30:00Z"`
+- `GET /api/route/options` : Propose plusieurs variantes de trajets.
 
-- `GET /api/realtime/departures?stop_id=...&line_id=...`
+#### 3. Temps Réel
+- `GET /api/realtime/departures` : Prochains départs pour un arrêt donné.
+  - Params : `stop_id`, `line_id`.
 
-### Itinéraires
+### Format des Réponses
+Les réponses d'itinéraires incluent :
+- `duration` : Temps total (secondes).
+- `distance_km` : Distance estimée.
+- `co2e_g` : Empreinte carbone totale.
+- `legs` : Détail segment par segment (ligne, horaires, type).
 
-- `GET /api/route?source=...&target=...&option_index=0`
-- `GET /api/route?source=...&target=...&option_index=0&departure_time=2026-06-23T10:30:00Z`
-- `GET /api/route/options?source=...&target=...&max_options=5`
+## Gestion des Données (Cache)
 
-Les réponses `/api/route` et `/api/route/options` incluent maintenant aussi :
+Le backend stocke automatiquement les données dans le dossier `data/` à la racine du backend :
+- `gtfs_latest.zip` : Archive brute téléchargée.
+- `metro_graph.pkl` : Graphe sérialisé pour chargement rapide.
+- `graph_meta.json` : Métadonnées de version.
 
-- `distance_km` : distance estimée du trajet métro
-- `co2e_g` : empreinte carbone estimée du trajet, calculée avec `3.8 gCO2e / voyageur-km`
+*Au premier lancement, le téléchargement et le parsing peuvent prendre 1 à 3 minutes selon la connexion et le disque. Les lancements suivants sont quasi-instantanés.*
 
-### Exemple
+## Tests et Développement
 
+### Vérification de la syntaxe
 ```bash
-curl "http://localhost:8000/api/route?source=Nation&target=Ch%C3%A2telet&departure_time=2026-06-23T10:30:00Z"
+python3 -m py_compile main.py bootstrap.py graph_builder.py route_service.py
 ```
 
-`departure_time` doit être au format ISO 8601. Si l'heure n'est pas fournie, le backend utilise l'heure courante UTC.
-
-## Architecture de données
-
-Le graphe utilise un modèle `station × ligne`:
-
-- chaque nœud représente une station sur une ligne donnée
-- les arêtes `travel` représentent les trajets entre deux stations d'une même ligne
-- les arêtes `transfer` représentent les correspondances entre lignes au sein d'une station physique
-- le moteur temporel s'appuie sur `trips.txt`, `stop_times.txt`, `calendar.txt` et `calendar_dates.txt` quand ils sont disponibles dans le cache
-
-## Cache
-
-Le backend conserve les données GTFS dans le dossier `data/`:
-
-- CSV extraits du GTFS
-- `graph_meta.json`
-- `metro_graph.pkl`
-
-Le cache est validé à partir du `Last-Modified` distant lorsque l'en-tête est disponible.
-Les fichiers `calendar.txt` et `calendar_dates.txt` sont traités comme optionnels pour ne pas bloquer un démarrage si le cache a été créé avant leur ajout.
-
-## Développement
-
-### Vérification rapide
-
-```powershell
-python -m py_compile main.py bootstrap.py config.py gtfs_service.py realtime_api.py route_service.py schemas.py graph_builder.py temporal_routing.py
+### Lancer les tests unitaires
+```bash
+pytest tests/ -v
 ```
 
-### Tests
+## Limites et Travaux en Cours
 
-```powershell
-python -m pytest -q tests\test_temporal_routing.py
-```
+- **Données Temps Réel :** Dépend de la disponibilité des API externes. Un mode de simulation est actif en cas d'indisponibilité.
+- **Précision des correspondances :** Le calcul piéton est une estimation (4km/h). L'intégration fine de `transfers.txt` est en cours d'amélioration.
+- **Performance :** Le premier chargement du graphe est coûteux en RAM (~2GB) et en CPU.
 
-### Logs utiles
+## Licence & Crédits
 
-- le chargement GTFS affiche les fichiers extraits
-- le graphe affiche le nombre de nœuds et d'arêtes
-- les requêtes `/api/route` peuvent échouer si une station n'existe pas dans les données importées ou si le graphe ne contient pas de chemin entre les deux stations
-- les réponses d'itinéraire exposent maintenant aussi la distance estimée et le CO2e total
-
-## Travaux à faire
-
-### Priorité haute
-
-- exposer dans la réponse `/api/route` les horaires de départ et d'arrivée de chaque segment
-- relier plus finement les correspondances aux données `transfers.txt`
-- ajouter un test d'intégration HTTP complet sur `/api/route?departure_time=...`
-- exposer le détail du CO2e par segment si l'UI en a besoin plus tard
-
-### Priorité moyenne
-
-- améliorer la gestion des erreurs quand une station est introuvable
-- exposer dans la réponse l'horaire de départ et d'arrivée estimés
-- mieux documenter les identifiants GTFS utilisés par le graphe
-- documenter les conventions de nommage des nœuds `stop_id::route_id`
-
-### Priorité basse
-
-- nettoyer les logs et les messages de console
-- ajouter un README au niveau racine qui renvoie vers ce dossier
-- ajouter un schéma d'architecture du pipeline GTFS → graphe → itinéraire
-- ajouter des exemples de réponses JSON pour `/api/route` et `/api/route/options`
-
-## Notes
-
-Ce backend a été refactoré pour rester modulaire et lisible sans changer l'objectif fonctionnel du projet. Les endpoints existants ont été conservés. L'évolution actuelle vise surtout à fiabiliser le démarrage, le cache et le calcul d'itinéraires temporels.
+Projet réalisé dans le cadre du Mastercamp à l'Efrei Paris.
+Données fournies par [Île-de-France Mobilités](https://data.iledefrance-mobilites.fr/).

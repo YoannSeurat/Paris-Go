@@ -1,7 +1,7 @@
 
-  # Follow File Instructions
+  # Paris Go Frontend
 
-  This is a code bundle for Follow File Instructions. The original project is available at https://www.figma.com/design/sCLPSfZitRzmr230jV9psi/Follow-File-Instructions.
+The original project is available at https://www.figma.com/design/sCLPSfZitRzmr230jV9psi/Follow-File-Instructions.
 
   ## Running the code
 
