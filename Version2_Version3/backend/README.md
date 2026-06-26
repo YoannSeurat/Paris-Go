@@ -49,7 +49,7 @@ Le moteur a maintenant une base temporelle fonctionnelle, mais il reste des amé
 ### 1. Créer un environnement Python
 
 ```powershell
-cd c:\Users\Yoann\Documents\GitHub\Paris-Go\Version2_Version3\backend
+cd Version2_Version3\backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
