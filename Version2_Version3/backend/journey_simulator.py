@@ -1,0 +1,447 @@
+"""
+journey_simulator.py
+
+Moteur de simulation d'itinéraire.
+
+Responsabilités :
+  - Prendre un chemin (liste de node_ids depuis Dijkstra) + heure de départ
+  - Calculer segment par segment :
+      * attente au quai jusqu'au prochain train réel (PRIM ou GTFS)
+      * temps dans le métro (somme des poids des arêtes du segment)
+      * correspondances (durée stockée dans les arêtes transfer)
+  - Retourner un SimulatedJourney avec tous les champs nécessaires à
+    l'affichage frontend
+
+Ce module NE fait PAS de recherche d'itinéraire (c'est graph_builder.py).
+Ce module NE fait PAS d'appels PRIM directs (c'est prim_cache.py).
+
+Architecture :
+    graph_builder  →  chemin (node_ids)
+         ↓
+    JourneySimulator  →  SimulatedJourney
+         ↓                     ↓
+    prim_cache            route_service → API response
+"""
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+import networkx as nx
+
+import prim_cache as _cache
+from prim_cache import SOURCE_STATIC, SOURCE_GTFS, SOURCE_PRIM, SOURCE_MIXED
+from temporal_routing import (
+    JourneyLeg,
+    _find_next_scheduled_leg_impl,
+    estimate_transfer_time,
+)
+
+
+# ---------------------------------------------------------------------------
+# Types de sortie
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SimulatedLeg:
+    """Un segment d'itinéraire après simulation temporelle complète."""
+
+    # Identification
+    line_id:        str
+    line_name:      str
+    stop_id_from:   str
+    stop_id_to:     str
+    station_from:   str
+    station_to:     str
+    edge_type:      str          # "travel" | "transfer" | "walk"
+    direction:      str          # headsign/destination ("Mairie d'Ivry")
+
+    # Horaires
+    departure_time:  datetime
+    arrival_time:    datetime
+    wait_seconds:    int         # attente au quai avant montée
+    travel_seconds:  int         # temps effectif dans le métro/marche
+
+    # Stations intermédiaires (pour l'affichage détaillé)
+    intermediate_stations: list[str] = field(default_factory=list)
+
+    # Données temps réel associées
+    realtime_departures: list[dict] = field(default_factory=list)
+    realtime_source: str = SOURCE_STATIC
+
+
+@dataclass
+class SimulatedJourney:
+    """Résultat complet d'une simulation d'itinéraire."""
+
+    # Identification
+    source_name:  str
+    target_name:  str
+    path:         list[str]      # node_ids du graphe
+
+    # Résumé
+    departure_time:       datetime
+    arrival_time:         datetime
+    total_seconds:        int
+    total_wait_seconds:   int     # somme des attentes à tous les quais
+    total_travel_seconds: int     # somme des temps en transport
+    total_transfer_seconds: int   # somme des correspondances
+
+    # Détail
+    legs: list[SimulatedLeg] = field(default_factory=list)
+
+    # Méta
+    realtime_source: str = SOURCE_STATIC
+    distance_km: float = 0.0
+    co2e_g: float = 0.0
+
+    # Indicateur de dégradation
+    is_fallback: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Simulateur
+# ---------------------------------------------------------------------------
+
+class JourneySimulator:
+    """
+    Simule temporellement un itinéraire à partir d'un chemin de node_ids.
+
+    Usage :
+        sim = JourneySimulator(graph, graph_data)
+        journey = sim.simulate(path, departure_time)
+    """
+
+    def __init__(
+        self,
+        graph: nx.Graph,
+        graph_data: dict,
+        transfer_time_default: int = 120,
+        gtfs_fallback=None,
+    ):
+        """
+        :param graph:                  Graphe NetworkX du réseau
+        :param graph_data:             Dict GTFS (stop_times, trips, calendar, ...)
+        :param transfer_time_default:  Temps de correspondance par défaut (s)
+        :param gtfs_fallback:          Callable(stop_id, route_id) optionnel pour
+                                       construire des départs synthétiques depuis GTFS
+        """
+        self._graph    = graph
+        self._graph_data = graph_data
+        self._default_transfer = transfer_time_default
+        self._gtfs_fallback    = gtfs_fallback
+
+    # ------------------------------------------------------------------
+    # API publique
+    # ------------------------------------------------------------------
+
+    def simulate(
+        self,
+        path: list[str],
+        departure_time: datetime,
+        source_name: str = "",
+        target_name: str = "",
+    ) -> SimulatedJourney:
+        """
+        Simule un trajet complet.
+
+        :param path:           Liste de node_ids (résultat de Dijkstra)
+        :param departure_time: Heure de départ (datetime timezone-aware UTC)
+        :param source_name:    Nom de la station de départ (pour le résumé)
+        :param target_name:    Nom de la station d'arrivée (pour le résumé)
+        :returns:              SimulatedJourney entièrement rempli
+        """
+        if not path or len(path) < 2:
+            return self._empty_journey(path, departure_time, source_name, target_name)
+
+        # S'assurer que departure_time est timezone-aware
+        if departure_time.tzinfo is None:
+            departure_time = departure_time.replace(tzinfo=timezone.utc)
+
+        # Découper le chemin en segments homogènes
+        raw_segments = self._split_into_segments(path)
+
+        # Simuler chaque segment
+        legs: list[SimulatedLeg] = []
+        sources_used: set[str] = set()
+        current_time = departure_time
+
+        for seg_type, seg_edges in raw_segments:
+            if seg_type == "transfer":
+                leg, current_time = self._simulate_transfer(seg_edges[0], current_time)
+                legs.append(leg)
+                sources_used.add(SOURCE_STATIC)
+            else:
+                leg, current_time, src = self._simulate_travel_segment(seg_edges, current_time)
+                legs.append(leg)
+                sources_used.add(src)
+
+        # Calculer les totaux
+        arrival_time         = current_time
+        total_seconds        = int((arrival_time - departure_time).total_seconds())
+        total_wait           = sum(l.wait_seconds for l in legs if l.edge_type == "travel")
+        total_travel         = sum(l.travel_seconds for l in legs if l.edge_type in ("travel", "walk"))
+        total_transfer       = sum(l.travel_seconds for l in legs if l.edge_type == "transfer")
+
+        # Source globale
+        realtime_source = self._resolve_source(sources_used)
+        is_fallback = SOURCE_PRIM not in sources_used and any(
+            l.edge_type == "travel" for l in legs
+        )
+
+        return SimulatedJourney(
+            source_name=source_name or (legs[0].station_from if legs else ""),
+            target_name=target_name or (legs[-1].station_to if legs else ""),
+            path=path,
+            departure_time=departure_time,
+            arrival_time=arrival_time,
+            total_seconds=total_seconds,
+            total_wait_seconds=total_wait,
+            total_travel_seconds=total_travel,
+            total_transfer_seconds=total_transfer,
+            legs=legs,
+            realtime_source=realtime_source,
+            is_fallback=is_fallback,
+        )
+
+    # ------------------------------------------------------------------
+    # Découpage du chemin en segments
+    # ------------------------------------------------------------------
+
+    def _split_into_segments(
+        self,
+        path: list[str],
+    ) -> list[tuple[str, list[tuple[str, str, dict]]]]:
+        """
+        Découpe le chemin en segments homogènes.
+
+        Retourne une liste de ("travel"|"transfer", [(u, v, edge_data), ...]).
+        Les arêtes travel consécutives de la même ligne sont groupées.
+        Chaque arête transfer est un segment solo.
+        """
+        segments: list[tuple[str, list]] = []
+        current_seg: list[tuple[str, str, dict]] = []
+        current_route: str | None = None
+
+        for u, v in zip(path[:-1], path[1:]):
+            edge = self._graph[u][v]
+            etype = edge.get("edge_type", "travel")
+            route = str(edge.get("route_id") or self._graph.nodes[u].get("route_id") or "")
+
+            if etype == "transfer":
+                if current_seg:
+                    segments.append(("travel", current_seg))
+                    current_seg = []
+                    current_route = None
+                segments.append(("transfer", [(u, v, edge)]))
+            else:
+                if current_route is None or current_route == route:
+                    current_seg.append((u, v, edge))
+                    current_route = route
+                else:
+                    # Changement de ligne sans transfer explicite
+                    segments.append(("travel", current_seg))
+                    current_seg = [(u, v, edge)]
+                    current_route = route
+
+        if current_seg:
+            segments.append(("travel", current_seg))
+
+        return segments
+
+    # ------------------------------------------------------------------
+    # Simulation d'un segment transfer
+    # ------------------------------------------------------------------
+
+    def _simulate_transfer(
+        self,
+        edge_tuple: tuple[str, str, dict],
+        current_time: datetime,
+    ) -> tuple[SimulatedLeg, datetime]:
+        u, v, edge = edge_tuple
+        transfer_seconds = int(edge.get("weight", self._default_transfer))
+        arrival_time = current_time + timedelta(seconds=transfer_seconds)
+
+        leg = SimulatedLeg(
+            line_id=str(self._graph.nodes[u].get("route_id", "")),
+            line_name=str(self._graph.nodes[u].get("line_name", "")),
+            stop_id_from=str(self._graph.nodes[u].get("stop_id", "")),
+            stop_id_to=str(self._graph.nodes[v].get("stop_id", "")),
+            station_from=str(self._graph.nodes[u].get("station_name", "")),
+            station_to=str(self._graph.nodes[v].get("station_name", "")),
+            edge_type="transfer",
+            direction="",
+            departure_time=current_time,
+            arrival_time=arrival_time,
+            wait_seconds=0,
+            travel_seconds=transfer_seconds,
+            realtime_source=SOURCE_STATIC,
+        )
+        return leg, arrival_time
+
+    # ------------------------------------------------------------------
+    # Simulation d'un segment travel (plusieurs arêtes, même ligne)
+    # ------------------------------------------------------------------
+
+    def _simulate_travel_segment(
+        self,
+        edges: list[tuple[str, str, dict]],
+        current_time: datetime,
+    ) -> tuple[SimulatedLeg, datetime, str]:
+        """
+        Simule un segment de trajet en métro.
+
+        Stratégie :
+          1. Chercher le prochain train PRIM sur le premier tronçon.
+          2. Si PRIM échoue, chercher via l'index GTFS (_find_next_scheduled_leg_impl).
+          3. Si GTFS échoue, utiliser les poids statiques (fallback).
+
+        Le temps de trajet total = somme des poids statiques des arêtes
+        (la même rame est dans le même train sur tout le segment).
+        Le temps d'attente = différence entre l'arrivée au quai et le départ du train.
+        """
+        first_u, first_v, first_edge = edges[0]
+        last_v = edges[-1][1]
+
+        route_id    = str(first_edge.get("route_id") or self._graph.nodes[first_u].get("route_id") or "")
+        stop_from   = str(self._graph.nodes[first_u].get("stop_id", ""))
+        stop_to     = str(self._graph.nodes[last_v].get("stop_id", ""))
+        station_from = str(self._graph.nodes[first_u].get("station_name", ""))
+        station_to   = str(self._graph.nodes[last_v].get("station_name", ""))
+        line_name    = str(self._graph.nodes[first_u].get("line_name", ""))
+
+        # Direction depuis l'arête (stockée lors de la construction du graphe)
+        direction = self._get_direction(first_u, first_v, first_edge)
+
+        # Temps de trajet statique total du segment
+        static_seconds = sum(int(e.get("weight", 0)) for _, _, e in edges)
+
+        # Stations intermédiaires (pour affichage détaillé)
+        intermediate = [
+            str(self._graph.nodes[u].get("station_name", ""))
+            for u, _, _ in edges[1:]
+        ]
+
+        # --- Tentative 1 : PRIM ---
+        rt_departures, src = _cache.get_departures(
+            stop_from,
+            route_id,
+            self._gtfs_fallback,
+        )
+
+        prim_departure_dt = self._find_next_prim_departure(rt_departures, current_time)
+
+        if prim_departure_dt is not None:
+            wait_seconds = max(0, int((prim_departure_dt - current_time).total_seconds()))
+            departure_dt = prim_departure_dt
+            arrival_dt   = departure_dt + timedelta(seconds=static_seconds)
+            used_src     = SOURCE_PRIM
+        else:
+            # --- Tentative 2 : index GTFS ---
+            stop_next = str(self._graph.nodes[first_v].get("stop_id", ""))
+            scheduled = _find_next_scheduled_leg_impl(
+                self._graph_data,
+                stop_from,
+                stop_next,
+                route_id,
+                current_time,
+            )
+
+            if scheduled is not None:
+                wait_seconds = scheduled["wait_time_seconds"]
+                departure_dt = scheduled["departure_time"]
+                arrival_dt   = departure_dt + timedelta(seconds=static_seconds)
+                used_src     = SOURCE_GTFS
+            else:
+                # --- Fallback statique ---
+                wait_seconds = 0
+                departure_dt = current_time
+                arrival_dt   = current_time + timedelta(seconds=static_seconds)
+                used_src     = SOURCE_STATIC
+
+        leg = SimulatedLeg(
+            line_id=route_id,
+            line_name=line_name,
+            stop_id_from=stop_from,
+            stop_id_to=stop_to,
+            station_from=station_from,
+            station_to=station_to,
+            edge_type="travel" if used_src != SOURCE_STATIC else "walk",
+            direction=direction,
+            departure_time=departure_dt,
+            arrival_time=arrival_dt,
+            wait_seconds=wait_seconds,
+            travel_seconds=static_seconds,
+            intermediate_stations=intermediate,
+            realtime_departures=rt_departures[:3],   # max 3 pour le frontend
+            realtime_source=used_src,
+        )
+
+        return leg, arrival_dt, used_src
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _get_direction(self, u: str, v: str, edge: dict) -> str:
+        """
+        Récupère la destination affichée pour une arête orientée u→v.
+        Utilise les clés orientées stockées lors de la construction du graphe
+        (format : destination_{node_u}_{node_v}).
+        """
+        oriented = edge.get(f"destination_{u}_{v}")
+        if oriented:
+            return str(oriented)
+        return str(edge.get("destination") or "")
+
+    @staticmethod
+    def _find_next_prim_departure(
+        departures: list[dict],
+        current_time: datetime,
+    ) -> datetime | None:
+        """
+        Trouve le premier départ PRIM après current_time.
+
+        Les données PRIM ont une clé "expected" au format ISO 8601.
+        """
+        for dep in departures:
+            exp_str = dep.get("expected") or dep.get("aimed", "")
+            if not exp_str:
+                continue
+            try:
+                exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+                if exp_dt >= current_time:
+                    return exp_dt
+            except (ValueError, AttributeError):
+                continue
+        return None
+
+    @staticmethod
+    def _resolve_source(sources: set[str]) -> str:
+        if not sources or sources == {SOURCE_STATIC}:
+            return SOURCE_STATIC
+        if sources == {SOURCE_PRIM}:
+            return SOURCE_PRIM
+        if sources == {SOURCE_GTFS}:
+            return SOURCE_GTFS
+        return SOURCE_MIXED
+
+    @staticmethod
+    def _empty_journey(
+        path: list[str],
+        departure_time: datetime,
+        source_name: str,
+        target_name: str,
+    ) -> SimulatedJourney:
+        return SimulatedJourney(
+            source_name=source_name,
+            target_name=target_name,
+            path=path,
+            departure_time=departure_time,
+            arrival_time=departure_time,
+            total_seconds=0,
+            total_wait_seconds=0,
+            total_travel_seconds=0,
+            total_transfer_seconds=0,
+            legs=[],
+            realtime_source=SOURCE_STATIC,
+        )

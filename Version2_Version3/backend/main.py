@@ -1,3 +1,13 @@
+"""
+main.py — Serveur FastAPI Paris Go
+
+Modifications par rapport à la version précédente :
+  - /api/route/options  : passe graph_data + departure_time → options déjà simulées
+  - /api/route          : inchangé en signature, mais reçoit une simulation complète
+  - /api/route/refresh  : nouveau — resimule un chemin existant (mise à jour continue)
+  - /api/realtime/status: nouveau — état du cache PRIM (hits, misses, source)
+"""
+
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Annotated
@@ -9,26 +19,49 @@ from fastapi.middleware.cors import CORSMiddleware
 from bootstrap import build_metro_graph
 from gtfs_service import ensure_cache_dir
 from graph_builder import find_line_intersections, get_route_short_name
+import prim_cache
 from realtime_api import fetch_realtime_departures
-from route_service import build_route_options_response, build_route_response
-from schemas import ConnectivityResponse, EdgeOut, RealtimeDepartureOut, RouteOptionsResponse, RouteResponse, StationNodeOut
+from route_service import build_route_options_response, build_route_response, refresh_route
+from schemas import (
+    ConnectivityResponse,
+    EdgeOut,
+    RealtimeDepartureOut,
+    RouteOptionsResponse,
+    RouteResponse,
+    StationNodeOut,
+)
 from temporal_routing import warmup_schedule_index
 
 
+# ---------------------------------------------------------------------------
+# Lifespan : initialisation au démarrage
+# ---------------------------------------------------------------------------
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    import asyncio, concurrent.futures
+    import asyncio
+    import concurrent.futures
+
     metro_graph, gtfs_last_modified, graph_data = build_metro_graph()
     app.state.metro_graph = metro_graph
     app.state.metro_gtfs_last_modified = gtfs_last_modified
     app.state.graph_data = graph_data
+
     # Pré-construire l'index horaire en arrière-plan pour que le premier
     # appel de trajet soit instantané (sans bloquer le démarrage du serveur).
     loop = asyncio.get_event_loop()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     loop.run_in_executor(executor, warmup_schedule_index, graph_data)
+
     yield
 
+    # Nettoyage optionnel au shutdown
+    prim_cache.clear()
+
+
+# ---------------------------------------------------------------------------
+# Application
+# ---------------------------------------------------------------------------
 
 app = FastAPI(title="Paris Go", lifespan=lifespan)
 
@@ -45,12 +78,32 @@ app.state.metro_gtfs_last_modified = None
 app.state.graph_data = None
 
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
 def _ensure_graph():
     graph = getattr(app.state, "metro_graph", None)
     if graph is None:
         raise HTTPException(status_code=503, detail="Graphe métro non initialisé")
     return graph
 
+
+def _parse_departure_time(departure_time: str | None) -> datetime:
+    if departure_time:
+        try:
+            return datetime.fromisoformat(departure_time.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            raise HTTPException(
+                status_code=400,
+                detail="Format departure_time invalide (ISO 8601 attendu, ex: 2026-06-23T10:30:00Z)",
+            )
+    return datetime.now(timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Endpoints existants (inchangés en signature)
+# ---------------------------------------------------------------------------
 
 @app.get(
     "/api/stations",
@@ -113,36 +166,72 @@ def get_realtime_departures(
     line_id: Annotated[str | None, Query(description="Identifiant PRIM ou GTFS de la ligne")] = None,
 ) -> list[RealtimeDepartureOut]:
     departures = fetch_realtime_departures(stop_id, line_id=line_id, debug=False)
-    return [RealtimeDepartureOut(**departure) for departure in departures]
+    return [RealtimeDepartureOut(**d) for d in departures]
+
+
+# ---------------------------------------------------------------------------
+# Endpoints de calcul d'itinéraire
+# ---------------------------------------------------------------------------
+
+@app.get(
+    "/api/route/options",
+    responses={503: {"description": "Graphe métro non initialisé"}},
+    summary="Retourne jusqu'à N itinéraires, chacun déjà simulé avec horaires réels",
+)
+def get_route_options(
+    source: Annotated[str, Query(description="Nom de la station de départ")],
+    target: Annotated[str, Query(description="Nom de la station d'arrivée")],
+    max_options: Annotated[int, Query(ge=1, le=10, description="Nombre maximal de trajets")] = 5,
+    departure_time: Annotated[
+        str | None,
+        Query(description="Heure de départ ISO 8601 (défaut : maintenant)"),
+    ] = None,
+) -> RouteOptionsResponse:
+    """
+    Objectif 1 : chaque option est déjà simulée avant son affichage.
+    Chaque option contient l'heure réelle de départ/arrivée, les attentes,
+    les correspondances et la source des données (PRIM/GTFS/STATIC).
+    """
+    graph = _ensure_graph()
+    graph_data = getattr(app.state, "graph_data", None)
+    departure_dt = _parse_departure_time(departure_time)
+
+    return build_route_options_response(
+        graph,
+        source,
+        target,
+        max_options=max_options,
+        graph_data=graph_data,
+        departure_time=departure_dt,
+    )
 
 
 @app.get(
     "/api/route",
     responses={
-        400: {"description": "Format departure_time invalide"},
+        400: {"description": "Format departure_time invalide ou index invalide"},
         503: {"description": "Graphe métro non initialisé"},
     },
+    summary="Retourne le détail complet d'un itinéraire sélectionné",
 )
 def get_route(
     source: Annotated[str, Query(description="Nom de la station de départ")],
     target: Annotated[str, Query(description="Nom de la station d'arrivée")],
-    option_index: Annotated[int, Query(ge=0, description="Indice du trajet à sélectionner")] = 0,
+    option_index: Annotated[int, Query(ge=0, description="Indice du trajet sélectionné")] = 0,
     departure_time: Annotated[
         str | None,
-        Query(description="Heure de départ (ISO 8601 UTC, ex: 2026-06-23T10:30:00Z)"),
+        Query(description="Heure de départ ISO 8601 (défaut : maintenant)"),
     ] = None,
 ) -> RouteResponse:
+    """
+    Objectif 2 : détail complet du trajet sélectionné.
+    Contient pour chaque segment : heure départ/arrivée, attente, direction,
+    stations intermédiaires, données temps réel PRIM.
+    Ne refait PAS Dijkstra — utilise l'index option_index.
+    """
     graph = _ensure_graph()
     graph_data = getattr(app.state, "graph_data", None)
-
-    departure_dt = None
-    if departure_time:
-        try:
-            departure_dt = datetime.fromisoformat(departure_time.replace("Z", "+00:00"))
-        except (ValueError, AttributeError):
-            raise HTTPException(status_code=400, detail="Format departure_time invalide (ISO 8601 attendu)")
-    else:
-        departure_dt = datetime.now(timezone.utc)
+    departure_dt = _parse_departure_time(departure_time)
 
     return build_route_response(
         graph,
@@ -155,17 +244,74 @@ def get_route(
 
 
 @app.get(
-    "/api/route/options",
-    responses={503: {"description": "Graphe métro non initialisé"}},
+    "/api/route/refresh",
+    responses={
+        400: {"description": "Format departure_time invalide ou index invalide"},
+        503: {"description": "Graphe métro non initialisé"},
+    },
+    summary="Mise à jour continue d'un itinéraire affiché",
 )
-def get_route_options(
+def refresh_route_endpoint(
     source: Annotated[str, Query(description="Nom de la station de départ")],
     target: Annotated[str, Query(description="Nom de la station d'arrivée")],
-    max_options: Annotated[int, Query(ge=1, le=10, description="Nombre maximal de trajets à proposer")] = 5,
-) -> RouteOptionsResponse:
-    graph = _ensure_graph()
-    return build_route_options_response(graph, source, target, max_options=max_options)
+    option_index: Annotated[int, Query(ge=0, description="Indice du trajet à rafraîchir")] = 0,
+    departure_time: Annotated[
+        str | None,
+        Query(description="Heure de départ ISO 8601 (défaut : maintenant)"),
+    ] = None,
+) -> RouteResponse:
+    """
+    Objectif 3 : mise à jour automatique toutes les 20-30 secondes.
 
+    Resimule le trajet existant avec les données PRIM les plus récentes.
+    Ne refait PAS Dijkstra.
+    Le cache PRIM (TTL 30s) garantit qu'un appel immédiatement après le
+    précédent n'entraîne pas de nouvel appel réseau vers PRIM.
+    Le frontend doit appeler cet endpoint en polling (ex: setInterval 30s).
+    """
+    graph = _ensure_graph()
+    graph_data = getattr(app.state, "graph_data", None)
+    departure_dt = _parse_departure_time(departure_time)
+
+    return refresh_route(
+        graph,
+        source,
+        target,
+        option_index=option_index,
+        graph_data=graph_data,
+        departure_time=departure_dt,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Endpoint de statut du cache PRIM (objectif 4 & 5 : fallback + monitoring)
+# ---------------------------------------------------------------------------
+
+@app.get(
+    "/api/realtime/status",
+    summary="État du cache PRIM et statistiques d'utilisation",
+)
+def get_realtime_status() -> dict:
+    """
+    Retourne les statistiques du cache PRIM.
+    Utile pour le monitoring et pour que le frontend sache afficher
+    un avertissement si les données temps réel ne sont pas disponibles.
+
+    Exemple de réponse :
+    {
+        "cache_stats": {"hits": 12, "misses": 3, "errors": 0},
+        "cache_ttl_seconds": 30
+    }
+    """
+    return {
+        "cache_stats": prim_cache.get_stats(),
+        "cache_ttl_seconds": prim_cache.CACHE_TTL_SECONDS,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Point d'entrée script (debug local)
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     print("=== Chargement du réseau métro ===\n")

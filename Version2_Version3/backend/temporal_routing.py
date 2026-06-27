@@ -692,105 +692,138 @@ def evaluate_temporal_path(
     """
     Évalue un chemin déjà connu en tenant compte des horaires GTFS.
 
-    Contrairement à temporal_shortest_path_by_name(),
-    cette fonction NE RECHERCHE PAS un itinéraire.
-    Elle suit simplement le chemin fourni.
-    """
+    Contrairement à temporal_shortest_path_by_name(), cette fonction NE
+    RECHERCHE PAS un itinéraire — elle suit simplement le chemin fourni.
 
+    Regroupement des arêtes par segment de ligne :
+    Un trajet de 6 stations sur la ligne 1 est représenté comme UN SEUL
+    JourneyLeg (pas 6 legs individuels). Cela correspond à la réalité :
+    on monte dans un train et on ne change pas de rame entre deux stations.
+
+    La logique est :
+      1. Identifier les "segments" : séquences d'arêtes travel consécutives
+         sur la même route_id, séparées par des arêtes transfer.
+      2. Pour chaque segment, chercher le prochain train disponible sur le
+         premier tronçon (stop_from → stop_to_suivant), puis appliquer les
+         temps de trajet successifs de chaque arête pour calculer l'arrivée
+         finale du segment.
+      3. Les arêtes transfer restent des legs individuels (marche à pied).
+    """
     legs: list[JourneyLeg] = []
     current_time = departure_time
 
-    for current_node, next_node in zip(path[:-1], path[1:]):
+    # --- Découper le chemin en segments homogènes (travel par route / transfer) ---
+    # Un segment est une liste de (current_node, next_node, edge_data)
+    segments: list[list[tuple[str, str, dict]]] = []
+    current_segment: list[tuple[str, str, dict]] = []
+    current_route: str | None = None
 
+    for current_node, next_node in zip(path[:-1], path[1:]):
         edge_data = graph[current_node][next_node]
         edge_type = edge_data.get("edge_type", "travel")
+        route_id = str(edge_data.get("route_id") or graph.nodes[current_node].get("route_id") or "")
 
         if edge_type == "transfer":
+            # Fermer le segment travel en cours s'il y en a un
+            if current_segment:
+                segments.append(current_segment)
+                current_segment = []
+                current_route = None
+            # Le transfer est un segment solo
+            segments.append([(current_node, next_node, edge_data)])
+        else:
+            # Même ligne → prolonger le segment courant
+            if current_route is None or current_route == route_id:
+                current_segment.append((current_node, next_node, edge_data))
+                current_route = route_id
+            else:
+                # Changement de ligne sans transfer explicite (cas rare)
+                segments.append(current_segment)
+                current_segment = [(current_node, next_node, edge_data)]
+                current_route = route_id
 
-            transfer_seconds = estimate_transfer_time(
-                graph,
-                current_node,
-                next_node,
-            )
+    if current_segment:
+        segments.append(current_segment)
 
+    # --- Traiter chaque segment ---
+    for segment in segments:
+        first_node, second_node, first_edge = segment[0]
+        edge_type = first_edge.get("edge_type", "travel")
+
+        if edge_type == "transfer":
+            # Leg de correspondance : durée fixe stockée dans l'arête
+            transfer_seconds = int(first_edge.get("weight", 120))
             arrival_time = current_time + timedelta(seconds=transfer_seconds)
-
             legs.append(
                 JourneyLeg(
                     departure_time=current_time,
                     arrival_time=arrival_time,
                     wait_time_seconds=0,
                     travel_time_seconds=transfer_seconds,
-                    line_id=str(graph.nodes[current_node].get("route_id", "")),
-                    stop_id_from=str(graph.nodes[current_node].get("stop_id", "")),
-                    stop_id_to=str(graph.nodes[next_node].get("stop_id", "")),
+                    line_id=str(graph.nodes[first_node].get("route_id", "")),
+                    stop_id_from=str(graph.nodes[first_node].get("stop_id", "")),
+                    stop_id_to=str(graph.nodes[second_node].get("stop_id", "")),
                     edge_type="transfer",
                 )
             )
-
             current_time = arrival_time
+            continue
 
+        # Segment travel : regrouper toutes les arêtes en un seul leg
+        route_id = str(first_edge.get("route_id") or graph.nodes[first_node].get("route_id") or "")
+        stop_id_from = str(graph.nodes[first_node].get("stop_id", ""))
+        last_node = segment[-1][1]  # nœud d'arrivée finale du segment
+        stop_id_to = str(graph.nodes[last_node].get("stop_id", ""))
+
+        # Temps de trajet total du segment = somme des poids des arêtes
+        static_travel_seconds = sum(int(e.get("weight", 0)) for _, _, e in segment)
+
+        # Chercher le premier train disponible sur le premier tronçon du segment
+        scheduled = _find_next_scheduled_leg_impl(
+            graph_data,
+            stop_id_from,
+            str(graph.nodes[second_node].get("stop_id", "")),
+            route_id,
+            current_time,
+        )
+
+        if scheduled is None:
+            # Fallback statique : pas d'horaire trouvé, on utilise les poids
+            wait_seconds = 0
+            travel_seconds = static_travel_seconds
+            departure_dt = current_time
+            arrival_dt = current_time + timedelta(seconds=travel_seconds)
+            used_edge_type = "walk"
         else:
+            # Le train part à scheduled["departure_time"]
+            # Le temps d'attente est calculé depuis l'arrivée au quai
+            wait_seconds = scheduled["wait_time_seconds"]
+            departure_dt = scheduled["departure_time"]
 
-            from_data = graph.nodes[current_node]
-            to_data = graph.nodes[next_node]
+            # Temps réel = somme des poids statiques des arêtes du segment
+            # (on dispose du temps du premier tronçon via scheduled, mais pour
+            # les tronçons suivants on utilise les poids statiques du graphe
+            # qui sont déjà une moyenne sur tous les trips — c'est la meilleure
+            # approximation sans charger le GTFS complet pour chaque segment)
+            travel_seconds = static_travel_seconds
+            arrival_dt = departure_dt + timedelta(seconds=travel_seconds)
+            used_edge_type = "travel"
 
-            route_id = str(
-                edge_data.get("route_id")
-                or from_data.get("route_id")
-                or ""
+        legs.append(
+            JourneyLeg(
+                departure_time=departure_dt,
+                arrival_time=arrival_dt,
+                wait_time_seconds=wait_seconds,
+                travel_time_seconds=travel_seconds,
+                line_id=route_id,
+                stop_id_from=stop_id_from,
+                stop_id_to=stop_id_to,
+                edge_type=used_edge_type,
             )
-
-            scheduled = _find_next_scheduled_leg_impl(
-                graph_data,
-                str(from_data.get("stop_id", "")),
-                str(to_data.get("stop_id", "")),
-                route_id,
-                current_time,
-            )
-
-            if scheduled is None:
-
-                travel_seconds = int(edge_data.get("weight", 0))
-
-                arrival_time = current_time + timedelta(
-                    seconds=travel_seconds
-                )
-
-                legs.append(
-                    JourneyLeg(
-                        departure_time=current_time,
-                        arrival_time=arrival_time,
-                        wait_time_seconds=0,
-                        travel_time_seconds=travel_seconds,
-                        line_id=route_id,
-                        stop_id_from=str(from_data.get("stop_id", "")),
-                        stop_id_to=str(to_data.get("stop_id", "")),
-                        edge_type="walk",
-                    )
-                )
-
-                current_time = arrival_time
-
-            else:
-
-                legs.append(
-                    JourneyLeg(
-                        departure_time=scheduled["departure_time"],
-                        arrival_time=scheduled["arrival_time"],
-                        wait_time_seconds=scheduled["wait_time_seconds"],
-                        travel_time_seconds=scheduled["travel_time_seconds"],
-                        line_id=route_id,
-                        stop_id_from=str(from_data.get("stop_id", "")),
-                        stop_id_to=str(to_data.get("stop_id", "")),
-                        edge_type="travel",
-                    )
-                )
-
-                current_time = scheduled["arrival_time"]
+        )
+        current_time = arrival_dt
 
     duration = int((current_time - departure_time).total_seconds())
-
     return duration, legs
 
 def temporal_shortest_path_by_name(

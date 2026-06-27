@@ -15,17 +15,17 @@ const TILE_SIZE = 256;
 // ─── Line colors (RATP / SNCF official) ──────────────────────────────────────
 
 const LINE_COLORS: Record<string, { bg: string; text: string }> = {
-  "1": { bg: "#FFCE00", text: "#1a1a1a" },
-  "2": { bg: "#0064B0", text: "#ffffff" },
-  "3": { bg: "#9F9825", text: "#ffffff" },
+  "1":  { bg: "#FFCE00", text: "#1a1a1a" },
+  "2":  { bg: "#0064B0", text: "#ffffff" },
+  "3":  { bg: "#9F9825", text: "#ffffff" },
   "3b": { bg: "#98D4E2", text: "#1a1a1a" },
-  "4": { bg: "#C04191", text: "#ffffff" },
-  "5": { bg: "#F28E42", text: "#ffffff" },
-  "6": { bg: "#83C491", text: "#1a1a1a" },
-  "7": { bg: "#F3A4BA", text: "#1a1a1a" },
+  "4":  { bg: "#C04191", text: "#ffffff" },
+  "5":  { bg: "#F28E42", text: "#ffffff" },
+  "6":  { bg: "#83C491", text: "#1a1a1a" },
+  "7":  { bg: "#F3A4BA", text: "#1a1a1a" },
   "7b": { bg: "#83C491", text: "#1a1a1a" },
-  "8": { bg: "#CEADD2", text: "#1a1a1a" },
-  "9": { bg: "#D5C900", text: "#1a1a1a" },
+  "8":  { bg: "#CEADD2", text: "#1a1a1a" },
+  "9":  { bg: "#D5C900", text: "#1a1a1a" },
   "10": { bg: "#C9910D", text: "#ffffff" },
   "11": { bg: "#8D5E2A", text: "#ffffff" },
   "12": { bg: "#00814F", text: "#ffffff" },
@@ -58,9 +58,21 @@ interface GraphEdge {
   weight?: number;
 }
 
+interface SimulatedJourneySummary {
+  departure_time: string;
+  arrival_time: string;
+  total_seconds: number;
+  total_wait_seconds: number;
+  total_travel_seconds: number;
+  total_transfer_seconds: number;
+  realtime_source: string;
+  is_fallback: boolean;
+}
+
 interface RouteOption {
   option_index: number;
   duration_minutes: number;
+  duration_realtime: number;
   distance_km: number;
   co2_grams: number;
   n_transfers: number;
@@ -68,6 +80,8 @@ interface RouteOption {
   arrival_time?: string;
   lines: string[];
   summary?: string;
+  realtime_source: string;
+  simulation?: SimulatedJourneySummary;
 }
 
 interface RealtimeDeparture {
@@ -75,6 +89,24 @@ interface RealtimeDeparture {
   time: string;
   delay_minutes: number;
   platform?: string;
+}
+
+interface BackendLeg {
+  line_id: string;
+  line_name: string;
+  stop_id_from: string;
+  stop_id_to: string;
+  station_from: string;
+  station_to: string;
+  edge_type: string;
+  direction: string;
+  departure_time: string;
+  arrival_time: string;
+  wait_seconds: number;
+  travel_seconds: number;
+  intermediate_stations: string[];
+  realtime_departures: { line: string; destination: string; expected: string; aimed: string }[];
+  realtime_source: string;
 }
 
 interface RouteStep {
@@ -86,6 +118,7 @@ interface RouteStep {
   distance_km?: number;
   departure_time?: string;
   arrival_time?: string;
+  wait_minutes?: number;
   n_stops?: number;
   stops?: string[];
   realtime_departures?: RealtimeDeparture[];
@@ -93,6 +126,7 @@ interface RouteStep {
   lat?: number;
   lon?: number;
   destination?: string;
+  realtime_source?: string;
 }
 
 interface RouteDetail {
@@ -104,6 +138,8 @@ interface RouteDetail {
   departure_time?: string;
   arrival_time?: string;
   steps: RouteStep[];
+  realtime_source: string;
+  simulation?: SimulatedJourneySummary;
   message?: string;
 }
 
@@ -169,35 +205,25 @@ function parseBaseTime(dep?: string): Date {
 function getFormattedTimes(baseTime: Date, durationMinutes: number) {
   const pad = (n: number) => String(n).padStart(2, "0");
   const departureStr = `${pad(baseTime.getHours())}:${pad(baseTime.getMinutes())}`;
-
   const arrivalTime = new Date(baseTime.getTime() + durationMinutes * 60 * 1000);
   const arrivalStr = `${pad(arrivalTime.getHours())}:${pad(arrivalTime.getMinutes())}`;
-
   return { departureStr, arrivalStr };
 }
 
 function parseRealtimeDeparture(dep: any): RealtimeDeparture {
   let timeStr = "";
   let delayMinutes = 0;
-
   try {
     const expectedTime = new Date(dep.expected || dep.aimed);
     const aimedTime = new Date(dep.aimed || dep.expected);
-
     const pad = (n: number) => String(n).padStart(2, "0");
     timeStr = `${pad(expectedTime.getHours())}:${pad(expectedTime.getMinutes())}`;
-
     const diffMs = expectedTime.getTime() - aimedTime.getTime();
     delayMinutes = Math.max(0, Math.round(diffMs / (60 * 1000)));
   } catch {
     timeStr = "--:--";
   }
-
-  return {
-    destination: dep.destination || "",
-    time: timeStr,
-    delay_minutes: delayMinutes
-  };
+  return { destination: dep.destination || "", time: timeStr, delay_minutes: delayMinutes };
 }
 
 function formatIsoToTime(isoStr?: string): string | undefined {
@@ -212,14 +238,38 @@ function formatIsoToTime(isoStr?: string): string | undefined {
   }
 }
 
+// Convertit les BackendLeg en RouteStep — utilisé pour /api/route et /api/route/refresh
+function legsToSteps(legs: BackendLeg[]): RouteStep[] {
+  return legs.map((leg): RouteStep => ({
+    type: leg.edge_type === "transfer" ? "transfer"
+        : leg.edge_type === "walk"     ? "walk"
+        : "transit",
+    line: leg.line_name || undefined,
+    from_station: leg.station_from,
+    to_station: leg.station_to,
+    duration_minutes: Math.round(leg.travel_seconds / 60),
+    departure_time: formatIsoToTime(leg.departure_time),
+    arrival_time: formatIsoToTime(leg.arrival_time),
+    wait_minutes: leg.wait_seconds > 0 ? Math.round(leg.wait_seconds / 60) : undefined,
+    n_stops: leg.intermediate_stations.length + 1,
+    stops: leg.intermediate_stations.length > 0
+      ? [leg.station_from, ...leg.intermediate_stations, leg.station_to]
+      : undefined,
+    destination: leg.direction || undefined,
+    realtime_departures: leg.realtime_departures.length > 0
+      ? leg.realtime_departures.map(parseRealtimeDeparture)
+      : undefined,
+    realtime_source: leg.realtime_source,
+  }));
+}
+
+// Fallback : reconstruit les steps depuis le path brut (ancien format)
 function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
   if (!path || path.length === 0) return [];
 
   const stationCoordsByName: { [name: string]: [number, number] } = {};
   stations.forEach(s => {
-    if (s && s.name) {
-      stationCoordsByName[s.name] = [s.lat, s.lon];
-    }
+    if (s && s.name) stationCoordsByName[s.name] = [s.lat, s.lon];
   });
 
   const steps: RouteStep[] = [];
@@ -227,11 +277,7 @@ function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
 
   for (let i = 0; i < path.length; i++) {
     const node = path[i];
-
-    if (i === 0) {
-      continue;
-    }
-
+    if (i === 0) continue;
     const prevNode = path[i - 1];
     const edgeType = node.edge_type;
     const weightSeconds = node.weight ?? 0;
@@ -245,18 +291,13 @@ function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
       : (stationCoordsByName[node.station_name] || [0, 0]);
 
     if (edgeType === "transfer") {
-      if (currentStep) {
-        steps.push(currentStep);
-        currentStep = null;
-      }
+      if (currentStep) { steps.push(currentStep); currentStep = null; }
       steps.push({
         type: "transfer",
         from_station: prevNode.station_name,
         to_station: node.station_name,
         duration_minutes: weightMinutes || 1,
         geometry: [fromCoords, toCoords],
-        lat: node.lat,
-        lon: node.lon,
         departure_time: formatIsoToTime(prevNode.departure_time),
         arrival_time: formatIsoToTime(node.arrival_time),
       });
@@ -264,23 +305,13 @@ function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
       if (currentStep && currentStep.type === "transit" && currentStep.line === prevNode.line_name) {
         currentStep.to_station = node.station_name;
         currentStep.duration_minutes += weightMinutes;
-        if (currentStep.stops) {
-          currentStep.stops.push(node.station_name);
-        }
-        if (currentStep.n_stops !== undefined) {
-          currentStep.n_stops += 1;
-        }
-        if (currentStep.geometry) {
-          currentStep.geometry.push(toCoords);
-        }
-        if (!currentStep.destination && node.destination) {
-          currentStep.destination = node.destination;
-        }
+        if (currentStep.stops) currentStep.stops.push(node.station_name);
+        if (currentStep.n_stops !== undefined) currentStep.n_stops += 1;
+        if (currentStep.geometry) currentStep.geometry.push(toCoords);
+        if (!currentStep.destination && node.destination) currentStep.destination = node.destination;
         currentStep.arrival_time = formatIsoToTime(node.arrival_time);
       } else {
-        if (currentStep) {
-          steps.push(currentStep);
-        }
+        if (currentStep) steps.push(currentStep);
         currentStep = {
           type: "transit",
           line: prevNode.line_name,
@@ -291,8 +322,6 @@ function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
           stops: [prevNode.station_name, node.station_name],
           geometry: [fromCoords, toCoords],
           destination: node.destination || undefined,
-          lat: node.lat,
-          lon: node.lon,
           departure_time: formatIsoToTime(prevNode.departure_time),
           arrival_time: formatIsoToTime(node.arrival_time),
           realtime_departures: prevNode.realtime_departures
@@ -302,16 +331,10 @@ function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
       }
     }
   }
-
-  if (currentStep) {
-    steps.push(currentStep);
-  }
-
+  if (currentStep) steps.push(currentStep);
   return steps;
 }
 
-/** Deduplicate raw backend nodes into one Station per unique station name.
- *  Merges all lines and picks the first valid lat/lon for each name. */
 function deduplicateStations(raw: BackendStationNode[]): Station[] {
   const map = new Map<string, { lat: number; lon: number; lines: Set<string> }>();
   for (const item of raw) {
@@ -320,7 +343,6 @@ function deduplicateStations(raw: BackendStationNode[]): Station[] {
     const existing = map.get(name);
     if (existing) {
       if (item.line_name) existing.lines.add(item.line_name);
-      // Keep first valid coordinates
       if ((!existing.lat || existing.lat === 0) && item.lat) {
         existing.lat = item.lat;
         existing.lon = item.lon ?? 0;
@@ -334,12 +356,47 @@ function deduplicateStations(raw: BackendStationNode[]): Station[] {
     }
   }
   return Array.from(map.entries()).map(([name, data]) => ({
-    id: name,  // use name as unique key
+    id: name,
     name,
     lat: data.lat,
     lon: data.lon,
     lines: Array.from(data.lines),
   }));
+}
+
+// Construit un RouteDetail depuis une réponse API /api/route ou /api/route/refresh
+function parseRouteResponse(res: any, idx: number, dep: string | undefined, stations: Station[]): RouteDetail {
+  const durationSeconds = res.duration_realtime ?? res.duration_static;
+  const durationMinutes = Math.round(durationSeconds / 60);
+  const baseTime = parseBaseTime(dep);
+
+  const steps = (res.legs && res.legs.length > 0)
+    ? legsToSteps(res.legs as BackendLeg[])
+    : parseRouteSteps(res.path || [], stations);
+
+  const sim: SimulatedJourneySummary | undefined = res.simulation;
+  const departureStr = sim?.departure_time
+    ? (formatIsoToTime(sim.departure_time) ?? getFormattedTimes(baseTime, durationMinutes).departureStr)
+    : getFormattedTimes(baseTime, durationMinutes).departureStr;
+  const arrivalStr = sim?.arrival_time
+    ? (formatIsoToTime(sim.arrival_time) ?? getFormattedTimes(baseTime, durationMinutes).arrivalStr)
+    : getFormattedTimes(baseTime, durationMinutes).arrivalStr;
+
+  const hasRealtime = steps.some(s => s.realtime_departures && s.realtime_departures.length > 0);
+
+  return {
+    option_index: idx,
+    duration_minutes: durationMinutes,
+    distance_km: res.distance_km,
+    co2_grams: res.co2e_g,
+    n_transfers: Math.max(0, steps.filter(s => s.type === "transfer").length),
+    departure_time: departureStr,
+    arrival_time: arrivalStr,
+    steps,
+    realtime_source: res.realtime_source ?? "STATIC",
+    simulation: sim,
+    message: hasRealtime ? "Départs temps réel disponibles." : undefined,
+  };
 }
 
 const api = {
@@ -349,7 +406,7 @@ const api = {
       name: item.station_name || "",
       lat: item.lat ?? 0,
       lon: item.lon ?? 0,
-      lines: item.line_name ? [item.line_name] : []
+      lines: item.line_name ? [item.line_name] : [],
     }))
   ),
   connectivity: () => apiFetch<any>("/api/connectivity").then(res => ({
@@ -357,245 +414,199 @@ const api = {
     n_nodes: res.node_count ?? 0,
     n_edges: res.edge_count ?? 0,
     n_lines: 16,
-    connected_components: res.is_connected ? 1 : 2
+    connected_components: res.is_connected ? 1 : 2,
   }) as NetworkInfo),
   edges: () => apiFetch<BackendEdge[]>("/api/edges").then(data =>
     data.map(item => ({
       source: item.from_node,
       target: item.to_node,
       line: item.line_name ?? "",
-      weight: item.weight
+      weight: item.weight,
     }))
   ),
+
   routeOptions: (from: string, to: string, dep?: string, stations: Station[] = []) => {
     const formattedDep = formatDepartureTime(dep);
     const p = new URLSearchParams({ source: from, target: to });
     if (formattedDep) p.set("departure_time", formattedDep);
     return apiFetch<any>(`/api/route/options?${p}`).then(res => {
       if (!res || !res.options) return [];
-      return res.options.map((opt: any) => {
+      return res.options.map((opt: any): RouteOption => {
+        const durationSeconds = opt.duration_realtime ?? opt.duration_static ?? 0;
+        const durationMinutes = Math.round(durationSeconds / 60);
+        const sim: SimulatedJourneySummary | undefined = opt.simulation;
+        const baseTime = parseBaseTime(dep);
+        const departureStr = sim?.departure_time
+          ? (formatIsoToTime(sim.departure_time) ?? getFormattedTimes(baseTime, durationMinutes).departureStr)
+          : getFormattedTimes(baseTime, durationMinutes).departureStr;
+        const arrivalStr = sim?.arrival_time
+          ? (formatIsoToTime(sim.arrival_time) ?? getFormattedTimes(baseTime, durationMinutes).arrivalStr)
+          : getFormattedTimes(baseTime, durationMinutes).arrivalStr;
+
         const steps = parseRouteSteps(opt.path || [], stations);
         const lines = steps.filter(s => s.type === "transit" && s.line).map(s => s.line!);
-        const lineSummaries = steps
-          .filter(s => s.type === "transit" && s.line)
-          .map(s => s.line);
-        const summary = lineSummaries.length > 0
-          ? `Métro ${lineSummaries.join(" → ")}`
-          : "Direct à pied";
-        const durationMinutes = Math.round(opt.duration_static / 60);
-
-        const baseTime = parseBaseTime(dep);
-        const { departureStr, arrivalStr } = getFormattedTimes(baseTime, durationMinutes);
+        const summary = lines.length > 0 ? `Métro ${lines.join(" → ")}` : "Direct";
 
         return {
           option_index: opt.option_index,
           duration_minutes: durationMinutes,
+          duration_realtime: durationSeconds,
           distance_km: opt.distance_km,
           co2_grams: opt.co2e_g,
           n_transfers: Math.max(0, steps.filter(s => s.type === "transfer").length),
-          lines: lines,
-          summary: summary,
+          lines,
+          summary,
           departure_time: departureStr,
           arrival_time: arrivalStr,
-        } as RouteOption;
+          realtime_source: opt.realtime_source ?? "STATIC",
+          simulation: sim,
+        };
       });
     });
   },
+
   route: (from: string, to: string, idx: number, dep?: string, stations: Station[] = []) => {
     const formattedDep = formatDepartureTime(dep);
     const p = new URLSearchParams({ source: from, target: to, option_index: String(idx) });
     if (formattedDep) p.set("departure_time", formattedDep);
-    return apiFetch<any>(`/api/route?${p}`).then(res => {
-      const durationSeconds = res.duration_realtime ?? res.duration_static;
-      const durationMinutes = Math.round(durationSeconds / 60);
-      const steps = parseRouteSteps(res.path || [], stations);
-      const baseTime = parseBaseTime(dep);
+    return apiFetch<any>(`/api/route?${p}`).then(res => parseRouteResponse(res, idx, dep, stations));
+  },
 
-      const firstStep = res.path?.[0];
-      const lastStep = res.path?.[res.path.length - 1];
-      const departureStr = firstStep?.departure_time
-        ? (formatIsoToTime(firstStep.departure_time) ?? getFormattedTimes(baseTime, durationMinutes).departureStr)
-        : getFormattedTimes(baseTime, durationMinutes).departureStr;
-      const arrivalStr = lastStep?.arrival_time
-        ? (formatIsoToTime(lastStep.arrival_time) ?? getFormattedTimes(baseTime, durationMinutes).arrivalStr)
-        : getFormattedTimes(baseTime, durationMinutes).arrivalStr;
-
-      const hasRealtime = steps.some(s => s.realtime_departures && s.realtime_departures.length > 0);
-
-      return {
-        option_index: idx,
-        duration_minutes: durationMinutes,
-        distance_km: res.distance_km,
-        co2_grams: res.co2e_g,
-        n_transfers: Math.max(0, steps.filter(s => s.type === "transfer").length),
-        departure_time: departureStr,
-        arrival_time: arrivalStr,
-        steps: steps,
-        message: hasRealtime
-          ? `Départs temps réel récupérés pour les quais.`
-          : undefined
-      } as RouteDetail;
-    });
+  refresh: (from: string, to: string, idx: number, dep?: string, stations: Station[] = []) => {
+    const formattedDep = formatDepartureTime(dep);
+    const p = new URLSearchParams({ source: from, target: to, option_index: String(idx) });
+    if (formattedDep) p.set("departure_time", formattedDep);
+    return apiFetch<any>(`/api/route/refresh?${p}`).then(res => parseRouteResponse(res, idx, dep, stations));
   },
 };
 
 // ─── Demo / fallback data ─────────────────────────────────────────────────────
 
 const DEMO_STATIONS: Station[] = [
-  { id: "chatelet", name: "Châtelet–Les Halles", lat: 48.8604, lon: 2.3474, lines: ["1", "4", "7", "11", "14", "A", "B", "D"] },
-  { id: "nation", name: "Nation", lat: 48.8483, lon: 2.3961, lines: ["1", "2", "6", "9", "A"] },
-  { id: "gare-du-nord", name: "Gare du Nord", lat: 48.8809, lon: 2.3553, lines: ["4", "5", "B", "D", "E"] },
-  { id: "opera", name: "Opéra", lat: 48.8722, lon: 2.3316, lines: ["3", "7", "8"] },
-  { id: "republique", name: "République", lat: 48.8675, lon: 2.3633, lines: ["3", "5", "8", "9", "11"] },
-  { id: "bastille", name: "Bastille", lat: 48.8533, lon: 2.3692, lines: ["1", "5", "8"] },
-  { id: "montparnasse", name: "Montparnasse–Bienvenüe", lat: 48.8421, lon: 2.3222, lines: ["4", "6", "12", "13"] },
-  { id: "saint-lazare", name: "Saint-Lazare", lat: 48.8757, lon: 2.3250, lines: ["3", "9", "12", "13", "14", "A", "E"] },
-  { id: "invalides", name: "Invalides", lat: 48.8617, lon: 2.3133, lines: ["8", "13", "C"] },
-  { id: "defense", name: "La Défense", lat: 48.8913, lon: 2.2382, lines: ["1", "A"] },
-  { id: "vincennes", name: "Château de Vincennes", lat: 48.8447, lon: 2.4390, lines: ["1"] },
-  { id: "gare-de-lyon", name: "Gare de Lyon", lat: 48.8448, lon: 2.3739, lines: ["1", "14", "A", "D"] },
-  { id: "porte-de-clignancourt", name: "Porte de Clignancourt", lat: 48.8986, lon: 2.3447, lines: ["4"] },
-  { id: "gabriel-peri", name: "Gabriel Péri", lat: 48.9124, lon: 2.2957, lines: ["13"] },
-  { id: "hotel-de-ville", name: "Hôtel de Ville", lat: 48.8576, lon: 2.3527, lines: ["1", "11"] },
-  { id: "saint-paul", name: "Saint-Paul", lat: 48.8548, lon: 2.3587, lines: ["1"] },
-  { id: "reuilly-diderot", name: "Reuilly–Diderot", lat: 48.8496, lon: 2.3872, lines: ["1", "8"] },
+  { id: "chatelet",    name: "Châtelet–Les Halles",    lat: 48.8604, lon: 2.3474, lines: ["1","4","7","11","14"] },
+  { id: "nation",      name: "Nation",                 lat: 48.8483, lon: 2.3961, lines: ["1","2","6","9"] },
+  { id: "gare-du-nord",name: "Gare du Nord",           lat: 48.8809, lon: 2.3553, lines: ["4","5"] },
+  { id: "opera",       name: "Opéra",                  lat: 48.8722, lon: 2.3316, lines: ["3","7","8"] },
+  { id: "republique",  name: "République",             lat: 48.8675, lon: 2.3633, lines: ["3","5","8","9","11"] },
+  { id: "bastille",    name: "Bastille",               lat: 48.8533, lon: 2.3692, lines: ["1","5","8"] },
+  { id: "montparnasse",name: "Montparnasse–Bienvenüe", lat: 48.8421, lon: 2.3222, lines: ["4","6","12","13"] },
+  { id: "saint-lazare",name: "Saint-Lazare",           lat: 48.8757, lon: 2.3250, lines: ["3","9","12","13","14"] },
+  { id: "invalides",   name: "Invalides",              lat: 48.8617, lon: 2.3133, lines: ["8","13"] },
+  { id: "defense",     name: "La Défense",             lat: 48.8913, lon: 2.2382, lines: ["1"] },
+  { id: "vincennes",   name: "Château de Vincennes",   lat: 48.8447, lon: 2.4390, lines: ["1"] },
+  { id: "gare-de-lyon",name: "Gare de Lyon",           lat: 48.8448, lon: 2.3739, lines: ["1","14"] },
+  { id: "hotel-de-ville",name: "Hôtel de Ville",       lat: 48.8576, lon: 2.3527, lines: ["1","11"] },
+  { id: "reuilly-diderot",name: "Reuilly–Diderot",     lat: 48.8496, lon: 2.3872, lines: ["1","8"] },
 ];
 
 const DEMO_EDGES: GraphEdge[] = [
-  // Line 1: La Défense ↔ … ↔ Châtelet ↔ … ↔ Nation ↔ Vincennes
   { source: "defense", target: "chatelet", line: "1" },
   { source: "chatelet", target: "hotel-de-ville", line: "1" },
-  { source: "hotel-de-ville", target: "saint-paul", line: "1" },
-  { source: "saint-paul", target: "bastille", line: "1" },
+  { source: "hotel-de-ville", target: "bastille", line: "1" },
   { source: "bastille", target: "gare-de-lyon", line: "1" },
   { source: "gare-de-lyon", target: "reuilly-diderot", line: "1" },
   { source: "reuilly-diderot", target: "nation", line: "1" },
   { source: "nation", target: "vincennes", line: "1" },
-  // Line 4: Clignancourt ↔ Gare du Nord ↔ Châtelet ↔ Montparnasse
-  { source: "porte-de-clignancourt", target: "gare-du-nord", line: "4" },
   { source: "gare-du-nord", target: "chatelet", line: "4" },
   { source: "chatelet", target: "montparnasse", line: "4" },
-  // Line 5: Gare du Nord ↔ République ↔ Bastille ↔ Gare de Lyon
   { source: "gare-du-nord", target: "republique", line: "5" },
   { source: "republique", target: "bastille", line: "5" },
-  { source: "bastille", target: "gare-de-lyon", line: "5" },
-  // Line 8: Invalides ↔ Opéra ↔ Bastille ↔ Reuilly-Diderot
   { source: "invalides", target: "opera", line: "8" },
   { source: "opera", target: "bastille", line: "8" },
   { source: "bastille", target: "reuilly-diderot", line: "8" },
-  // Line 9: Saint-Lazare ↔ Opéra ↔ République ↔ Nation
   { source: "saint-lazare", target: "opera", line: "9" },
   { source: "opera", target: "republique", line: "9" },
   { source: "republique", target: "nation", line: "9" },
-  // Line 11: Châtelet ↔ République
   { source: "chatelet", target: "republique", line: "11" },
-  // Line 12: Saint-Lazare ↔ Montparnasse
   { source: "saint-lazare", target: "montparnasse", line: "12" },
-  // Line 13: Gabriel Péri ↔ Saint-Lazare ↔ Invalides ↔ Montparnasse
-  { source: "gabriel-peri", target: "saint-lazare", line: "13" },
   { source: "saint-lazare", target: "invalides", line: "13" },
   { source: "invalides", target: "montparnasse", line: "13" },
-  // Line 14: Saint-Lazare ↔ Châtelet ↔ Gare de Lyon ↔ Nation
   { source: "saint-lazare", target: "chatelet", line: "14" },
   { source: "chatelet", target: "gare-de-lyon", line: "14" },
   { source: "gare-de-lyon", target: "nation", line: "14" },
-  // RER A: La Défense ↔ Châtelet ↔ Gare de Lyon ↔ Nation ↔ Vincennes
-  { source: "defense", target: "chatelet", line: "A" },
-  { source: "chatelet", target: "gare-de-lyon", line: "A" },
-  { source: "gare-de-lyon", target: "nation", line: "A" },
-  { source: "nation", target: "vincennes", line: "A" },
-  // RER B/D: Gare du Nord ↔ Châtelet ↔ Gare de Lyon
-  { source: "gare-du-nord", target: "chatelet", line: "B" },
-  { source: "gare-du-nord", target: "chatelet", line: "D" },
-  { source: "chatelet", target: "gare-de-lyon", line: "D" },
-  // RER E: Saint-Lazare ↔ Gare du Nord
-  { source: "saint-lazare", target: "gare-du-nord", line: "E" },
 ];
 
 const DEMO_OPTIONS: RouteOption[] = [
-  { option_index: 0, duration_minutes: 12, distance_km: 5.2, co2_grams: 28, n_transfers: 0, departure_time: "08:34", arrival_time: "08:46", lines: ["1"], summary: "Métro 1 direct" },
-  { option_index: 1, duration_minutes: 16, distance_km: 6.1, co2_grams: 32, n_transfers: 1, departure_time: "08:36", arrival_time: "08:52", lines: ["14", "A"], summary: "Métro 14 + RER A" },
-  { option_index: 2, duration_minutes: 31, distance_km: 6.8, co2_grams: 52, n_transfers: 2, departure_time: "08:38", arrival_time: "09:09", lines: ["9", "8"], summary: "Métro 9 + Métro 8" },
+  { option_index: 0, duration_minutes: 12, duration_realtime: 720, distance_km: 5.2, co2_grams: 28, n_transfers: 0, departure_time: "08:34", arrival_time: "08:46", lines: ["1"],      summary: "Métro 1 direct",   realtime_source: "STATIC" },
+  { option_index: 1, duration_minutes: 16, duration_realtime: 960, distance_km: 6.1, co2_grams: 32, n_transfers: 1, departure_time: "08:36", arrival_time: "08:52", lines: ["14","1"],  summary: "Métro 14 + Métro 1", realtime_source: "STATIC" },
+  { option_index: 2, duration_minutes: 31, duration_realtime: 1860,distance_km: 6.8, co2_grams: 52, n_transfers: 2, departure_time: "08:38", arrival_time: "09:09", lines: ["9","8"],   summary: "Métro 9 + Métro 8", realtime_source: "STATIC" },
 ];
 
 const DEMO_ROUTE: RouteDetail = {
   option_index: 0, duration_minutes: 12, distance_km: 5.2, co2_grams: 28,
   n_transfers: 0, departure_time: "08:34", arrival_time: "08:46",
+  realtime_source: "STATIC",
   steps: [{
     type: "transit", line: "1",
     from_station: "Châtelet–Les Halles", to_station: "Nation",
-    duration_minutes: 12, distance_km: 5.2,
-    departure_time: "08:34", arrival_time: "08:46", n_stops: 7,
-    stops: ["Châtelet", "Hôtel de Ville", "Saint-Paul", "Bastille", "Gare de Lyon", "Reuilly-Diderot", "Nation"],
+    duration_minutes: 12, departure_time: "08:34", arrival_time: "08:46",
+    n_stops: 7, destination: "Château de Vincennes",
+    stops: ["Châtelet","Hôtel de Ville","Bastille","Gare de Lyon","Reuilly-Diderot","Nation"],
     realtime_departures: [
-      { destination: "Château de Vincennes", time: "08:34", delay_minutes: 0, platform: "Voie A" },
-      { destination: "Château de Vincennes", time: "08:40", delay_minutes: 2, platform: "Voie A" },
+      { destination: "Château de Vincennes", time: "08:34", delay_minutes: 0 },
+      { destination: "Château de Vincennes", time: "08:40", delay_minutes: 2 },
     ],
-    geometry: [
-      [48.8604, 2.3474], [48.8576, 2.3527], [48.8548, 2.3587],
-      [48.8533, 2.3692], [48.8448, 2.3739], [48.8496, 2.3872], [48.8483, 2.3961],
-    ],
+    geometry: [[48.8604,2.3474],[48.8576,2.3527],[48.8533,2.3692],[48.8448,2.3739],[48.8496,2.3872],[48.8483,2.3961]],
   }],
 };
 
-const DEMO_NETWORK: NetworkInfo = {
-  status: "ok", n_nodes: 1842, n_edges: 4216, n_lines: 27, connected_components: 1,
-};
+const DEMO_NETWORK: NetworkInfo = { status: "ok", n_nodes: 1842, n_edges: 4216, n_lines: 27, connected_components: 1 };
 
-// ─── Formatting ───────────────────────────────────────────────────────────────
+// ─── Formatting helpers ───────────────────────────────────────────────────────
 
 function fmtMin(m: number) { return m < 60 ? `${m} min` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}`; }
 function fmtCO2(g: number) { return g < 1000 ? `${g} g` : `${(g / 1000).toFixed(1)} kg`; }
 function fmtDist(km: number) { return km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1)} km`; }
 
-// ─── Leaflet Map ────────────────────────────────────────────────────────────────
+function RealtimeSourceBadge({ source }: { source?: string }) {
+  if (!source || source === "STATIC") return null;
+  const config: Record<string, { label: string; color: string }> = {
+    PRIM:  { label: "Temps réel",        color: "bg-green-500/15 text-green-400 border-green-500/20" },
+    GTFS:  { label: "Horaires planifiés", color: "bg-blue-500/15 text-blue-400 border-blue-500/20"  },
+    MIXED: { label: "Mixte",             color: "bg-yellow-500/15 text-yellow-400 border-yellow-500/20" },
+  };
+  const c = config[source] ?? { label: source, color: "bg-slate-500/15 text-slate-400 border-slate-500/20" };
+  return (
+    <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border ${c.color}`}>
+      <span className="w-1 h-1 rounded-full bg-current" />
+      {c.label}
+    </span>
+  );
+}
 
-// Fix Leaflet default marker icon broken in Vite/webpack environments
+// ─── Leaflet map setup ────────────────────────────────────────────────────────
+
 delete (L.Icon.Default.prototype as any)._getIconUrl;
 L.Icon.Default.mergeOptions({
   iconRetinaUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon-2x.png",
-  iconUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png",
-  shadowUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
+  iconUrl:       "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png",
+  shadowUrl:     "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
 });
 
-/** Create an SVG circle marker icon for a metro station */
 function createStationIcon(color: string, isHighlighted = false, isDarkMode = false): L.DivIcon {
   const size = isHighlighted ? 14 : 9;
   const stroke = isHighlighted ? 3 : 2;
   const inner = isHighlighted ? 4 : 0;
   const svgSize = size + stroke * 2;
   const fillColor = isDarkMode ? "#12151e" : "white";
-  const svg = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="${svgSize}" height="${svgSize}" viewBox="0 0 ${svgSize} ${svgSize}">
-      <circle cx="${svgSize / 2}" cy="${svgSize / 2}" r="${size / 2}" fill="${fillColor}" stroke="${color}" stroke-width="${stroke}"/>
-      ${inner > 0 ? `<circle cx="${svgSize / 2}" cy="${svgSize / 2}" r="${inner}" fill="${color}"/>` : ""}
-    </svg>
-  `;
-  return L.divIcon({
-    html: svg,
-    className: "",
-    iconSize: [svgSize, svgSize],
-    iconAnchor: [svgSize / 2, svgSize / 2],
-  });
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgSize}" height="${svgSize}" viewBox="0 0 ${svgSize} ${svgSize}">
+    <circle cx="${svgSize/2}" cy="${svgSize/2}" r="${size/2}" fill="${fillColor}" stroke="${color}" stroke-width="${stroke}"/>
+    ${inner > 0 ? `<circle cx="${svgSize/2}" cy="${svgSize/2}" r="${inner}" fill="${color}"/>` : ""}
+  </svg>`;
+  return L.divIcon({ html: svg, className: "", iconSize: [svgSize, svgSize], iconAnchor: [svgSize/2, svgSize/2] });
 }
 
-/** Create a colored pin marker icon for origin/destination */
 function createPinIcon(fillColor: string, isDarkMode = false): L.DivIcon {
   const strokeColor = isDarkMode ? "#12151e" : "white";
-  const innerColor = isDarkMode ? "#12151e" : "white";
-  const svg = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="28" height="36" viewBox="0 0 28 36">
-      <path d="M14 0C6.268 0 0 6.268 0 14c0 10.5 14 22 14 22S28 24.5 28 14C28 6.268 21.732 0 14 0z" fill="${fillColor}" stroke="${strokeColor}" stroke-width="2"/>
-      <circle cx="14" cy="14" r="6" fill="${innerColor}"/>
-    </svg>
-  `;
-  return L.divIcon({
-    html: svg,
-    className: "",
-    iconSize: [28, 36],
-    iconAnchor: [14, 36],
-  });
+  const innerColor  = isDarkMode ? "#12151e" : "white";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="36" viewBox="0 0 28 36">
+    <path d="M14 0C6.268 0 0 6.268 0 14c0 10.5 14 22 14 22S28 24.5 28 14C28 6.268 21.732 0 14 0z" fill="${fillColor}" stroke="${strokeColor}" stroke-width="2"/>
+    <circle cx="14" cy="14" r="6" fill="${innerColor}"/>
+  </svg>`;
+  return L.divIcon({ html: svg, className: "", iconSize: [28, 36], iconAnchor: [14, 36] });
 }
+
+// ─── CustomMap ────────────────────────────────────────────────────────────────
 
 interface MapProps {
   route: RouteDetail | null;
@@ -611,211 +622,126 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
   const networkLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const initializedRef = useRef(false);
-  // Signal to layer effects that the map + layers are ready
   const [mapReady, setMapReady] = useState(false);
 
-  // Index stations by id (node_id)
   const stationById = useMemo(
     () => Object.fromEntries(rawStations.filter(s => s && s.id).map(s => [s.id, s])),
     [rawStations],
   );
 
-  // ── Initialize Leaflet map once ───────────────────────────────────────────────
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
-    if (initializedRef.current) return;
+    if (!container || initializedRef.current) return;
     initializedRef.current = true;
 
-    const map = L.map(container, {
-      center: [48.856, 2.352],
-      zoom: 13,
-      zoomControl: true,
-      attributionControl: true,
-      preferCanvas: false,
-    });
-
+    const map = L.map(container, { center: [48.856, 2.352], zoom: 13, zoomControl: true, preferCanvas: false });
     const tileUrl = isDarkMode
       ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
       : "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png";
-
-    // CartoDB tile layer
-    const tileLayer = L.tileLayer(
-      tileUrl,
-      {
-        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
-        subdomains: "abcd",
-        maxZoom: 19,
-      },
-    ).addTo(map);
-
-    networkLayerRef.current = L.layerGroup().addTo(map);
-    routeLayerRef.current = L.layerGroup().addTo(map);
-    mapRef.current = map;
-
-    // Save tileLayer to ref to change url later
+    const tileLayer = L.tileLayer(tileUrl, {
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
+      subdomains: "abcd", maxZoom: 19,
+    }).addTo(map);
     (map as any)._tileLayer = tileLayer;
 
-    // Recalculate size after React finishes painting, then mark ready
-    requestAnimationFrame(() => {
-      map.invalidateSize({ animate: false });
-      setMapReady(true);
-    });
+    networkLayerRef.current = L.layerGroup().addTo(map);
+    routeLayerRef.current   = L.layerGroup().addTo(map);
+    mapRef.current = map;
+    requestAnimationFrame(() => { map.invalidateSize({ animate: false }); setMapReady(true); });
 
     return () => {
       initializedRef.current = false;
       map.remove();
-      mapRef.current = null;
-      networkLayerRef.current = null;
-      routeLayerRef.current = null;
+      mapRef.current = null; networkLayerRef.current = null; routeLayerRef.current = null;
       setMapReady(false);
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Update tile layer URL when dark mode toggles ─────────────────────────────
   useEffect(() => {
     const map = mapRef.current as any;
     if (map && map._tileLayer) {
-      const tileUrl = isDarkMode
+      map._tileLayer.setUrl(isDarkMode
         ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-        : "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png";
-      map._tileLayer.setUrl(tileUrl);
+        : "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png");
     }
   }, [isDarkMode]);
 
-  // ── Draw network (all stations + lines) when no route is active ───────────────
   useEffect(() => {
     const map = mapRef.current;
     const netLayer = networkLayerRef.current;
-
-    // If map isn't ready yet (race on first render), retry after a tick
     if (!map || !netLayer) return;
-
     netLayer.clearLayers();
+    if (route || stations.length === 0) return;
 
-    if (route) return;
-    if (stations.length === 0) return;
-
-    // Draw metro line edges
     const displayedKeys = new Set(stations.map(s => `${s.name}::${s.lines?.[0] || ""}`));
     const drawnPairs = new Set<string>();
 
     edges.forEach(e => {
       const s = stationById[e.source];
       const t = stationById[e.target];
-      if (!s || !t) return;
-      if (!s.lat || !t.lat || s.lat === 0 || t.lat === 0) return;
-
+      if (!s || !t || !s.lat || !t.lat || s.lat === 0 || t.lat === 0) return;
       const sKey = `${s.name}::${s.lines?.[0] || ""}`;
       const tKey = `${t.name}::${t.lines?.[0] || ""}`;
-
-      // Don't draw connection lines if they connect stations that are not displayed
       if (!displayedKeys.has(sKey) || !displayedKeys.has(tKey)) return;
-
-      // Only draw a single line of the same line between any two physical stations
       const pairKey = [s.name, t.name, e.line].sort().join(" <-> ");
       if (drawnPairs.has(pairKey)) return;
       drawnPairs.add(pairKey);
-
-      L.polyline(
-        [[s.lat, s.lon], [t.lat, t.lon]],
-        { color: getLineBg(e.line), weight: 3, opacity: 0.75 },
-      ).addTo(netLayer);
+      L.polyline([[s.lat, s.lon], [t.lat, t.lon]], { color: getLineBg(e.line), weight: 3, opacity: 0.75 }).addTo(netLayer);
     });
 
-    // Draw station markers with hover tooltips
-    const validStations = stations.filter(
-      s => s && s.lat && s.lon && Math.abs(s.lat) > 0.001 && Math.abs(s.lon) > 0.001,
-    );
-
+    const validStations = stations.filter(s => s && s.lat && s.lon && Math.abs(s.lat) > 0.001);
     validStations.forEach(s => {
       const color = s.lines?.[0] ? getLineBg(s.lines[0]) : "#64748b";
-      L.marker([s.lat, s.lon], {
-        icon: createStationIcon(color, false, isDarkMode),
-        title: s.name,
-      })
-        .bindTooltip(s.name, {
-          permanent: false,
-          direction: "top",
-          offset: [0, -6],
-          className: "custom-tooltip",
-        })
+      L.marker([s.lat, s.lon], { icon: createStationIcon(color, false, isDarkMode), title: s.name })
+        .bindTooltip(s.name, { permanent: false, direction: "top", offset: [0, -6], className: "custom-tooltip" })
         .addTo(netLayer);
     });
-
-    // Fit map bounds to show all stations
     if (validStations.length > 0) {
-      const bounds = L.latLngBounds(validStations.map(s => [s.lat, s.lon] as L.LatLngTuple));
-      map.fitBounds(bounds, { padding: [30, 30], maxZoom: 14, animate: false });
+      map.fitBounds(L.latLngBounds(validStations.map(s => [s.lat, s.lon] as L.LatLngTuple)), { padding: [30, 30], maxZoom: 14, animate: false });
     }
   }, [mapReady, route, stations, edges, stationById, isDarkMode]);
 
-  // ── Draw active route ─────────────────────────────────────────────────────────
   useEffect(() => {
     const map = mapRef.current;
     const routeLayer = routeLayerRef.current;
     if (!map || !routeLayer) return;
-
     routeLayer.clearLayers();
     if (!route) return;
 
     const allPts: L.LatLngTuple[] = [];
-
     route.steps.forEach(step => {
       if (!step.geometry || step.geometry.length < 2) return;
       const color = step.line ? getLineBg(step.line) : "#94a3b8";
       const latlngs = step.geometry.map(([lat, lon]) => [lat, lon] as L.LatLngTuple);
       latlngs.forEach(p => allPts.push(p));
-
-      // Shadow + main line
       L.polyline(latlngs, { color: "#000", weight: 9, opacity: 0.25, lineCap: "round", lineJoin: "round" }).addTo(routeLayer);
       L.polyline(latlngs, { color, weight: 6, opacity: 0.95, lineCap: "round", lineJoin: "round" }).addTo(routeLayer);
-
-      // Intermediate stop markers
       step.stops?.forEach((stopName, idx) => {
         const coords = step.geometry?.[idx];
         if (!coords) return;
-        const c = step.line ? getLineBg(step.line) : "#94a3b8";
-        L.marker([coords[0], coords[1]], { icon: createStationIcon(c, false, isDarkMode), title: stopName, zIndexOffset: 200 })
+        L.marker([coords[0], coords[1]], { icon: createStationIcon(step.line ? getLineBg(step.line) : "#94a3b8", false, isDarkMode), title: stopName, zIndexOffset: 200 })
           .bindTooltip(stopName, { permanent: false, direction: "top", offset: [0, -6], className: "custom-tooltip" })
           .addTo(routeLayer);
       });
     });
 
-    // Origin marker (green)
     const firstStep = route.steps[0];
-    const lastStep = route.steps[route.steps.length - 1];
-    const og = firstStep?.geometry;
-    const dg = lastStep?.geometry;
-
-    if (og?.length) {
-      L.marker([og[0][0], og[0][1]], { icon: createPinIcon("#22c55e", isDarkMode), title: firstStep.from_station, zIndexOffset: 1000 })
-        .bindTooltip(firstStep.from_station, { permanent: false, direction: "top", className: "custom-tooltip" })
-        .addTo(routeLayer);
+    const lastStep  = route.steps[route.steps.length - 1];
+    if (firstStep?.geometry?.length) {
+      const og = firstStep.geometry[0];
+      L.marker([og[0], og[1]], { icon: createPinIcon("#22c55e", isDarkMode), title: firstStep.from_station, zIndexOffset: 1000 })
+        .bindTooltip(firstStep.from_station, { permanent: false, direction: "top", className: "custom-tooltip" }).addTo(routeLayer);
     }
-
-    // Destination marker (red)
-    if (dg?.length) {
-      const last = dg[dg.length - 1];
-      L.marker([last[0], last[1]], { icon: createPinIcon("#ef4444", isDarkMode), title: lastStep.to_station, zIndexOffset: 1000 })
-        .bindTooltip(lastStep.to_station, { permanent: false, direction: "top", className: "custom-tooltip" })
-        .addTo(routeLayer);
+    if (lastStep?.geometry?.length) {
+      const dg = lastStep.geometry[lastStep.geometry.length - 1];
+      L.marker([dg[0], dg[1]], { icon: createPinIcon("#ef4444", isDarkMode), title: lastStep.to_station, zIndexOffset: 1000 })
+        .bindTooltip(lastStep.to_station, { permanent: false, direction: "top", className: "custom-tooltip" }).addTo(routeLayer);
     }
-
-    // Auto-fit to route
-    if (allPts.length > 0) {
-      map.fitBounds(L.latLngBounds(allPts), { padding: [60, 60], maxZoom: 16, animate: true });
-    }
+    if (allPts.length > 0) map.fitBounds(L.latLngBounds(allPts), { padding: [60, 60], maxZoom: 16, animate: true });
   }, [mapReady, route, stations, isDarkMode]);
 
-  return (
-    <div
-      ref={containerRef}
-      style={{ width: "100%", height: "100%", background: isDarkMode ? "#0e1118" : "#f1f5f9", minHeight: 0 }}
-    />
-  );
+  return <div ref={containerRef} style={{ width: "100%", height: "100%", background: isDarkMode ? "#0e1118" : "#f1f5f9", minHeight: 0 }} />;
 }
-
 
 // ─── LineBadge ────────────────────────────────────────────────────────────────
 
@@ -824,94 +750,52 @@ function LineBadge({ line, size = "sm" }: { line: string; size?: "sm" | "md" | "
   const label = lineKey(line).slice(0, 2);
   const cls = size === "lg" ? "w-8 h-8 text-sm" : size === "md" ? "w-6 h-6 text-xs" : "w-5 h-5 text-[10px]";
   return (
-    <span
-      className={`inline-flex items-center justify-center font-bold rounded font-mono shrink-0 leading-none ${cls}`}
-      style={{ backgroundColor: bg, color: text }}
-    >
+    <span className={`inline-flex items-center justify-center font-bold rounded font-mono shrink-0 leading-none ${cls}`} style={{ backgroundColor: bg, color: text }}>
       {label}
     </span>
   );
 }
 
-// Helper for accent-insensitive, smart rank scoring of station search query
+// ─── Search score ─────────────────────────────────────────────────────────────
+
 function getSearchScore(station: Station, query: string): number {
   const cleanText = (str: string) =>
-    str.normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-
+    str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
   const normName = cleanText(station.name);
-  let normQuery = cleanText(query);
-
-  // Abbreviation mapping (e.g. st -> saint)
-  normQuery = normQuery.replace(/\bst\b/g, "saint");
-
+  let normQuery  = cleanText(query).replace(/\bst\b/g, "saint");
   if (!normQuery) return 0;
-
   let score = 0;
-
-  if (normName === normQuery) {
-    score += 10000;
-  } else if (normName.startsWith(normQuery)) {
-    score += 5000;
-  } else if (normName.includes(" " + normQuery)) {
-    score += 2000;
-  } else {
-    // Check stripped string fallback (e.g. "garedelest" includes "lest")
+  if (normName === normQuery)               score += 10000;
+  else if (normName.startsWith(normQuery))  score += 5000;
+  else if (normName.includes(" " + normQuery)) score += 2000;
+  else {
     const strip = (s: string) => s.replace(/\s+/g, "");
-    const strippedName = strip(normName);
-    const strippedQuery = strip(normQuery);
-    if (strippedName.includes(strippedQuery)) {
-      score += 500;
-      if (strippedName.startsWith(strippedQuery)) {
-        score += 200;
-      }
-    }
+    const sn = strip(normName), sq = strip(normQuery);
+    if (sn.includes(sq)) { score += 500; if (sn.startsWith(sq)) score += 200; }
   }
-
-  // Weight by importance (hubs with many lines score slightly higher for tie-breaking)
-  if (score > 0) {
-    score += (station.lines?.length || 0) * 10;
-  }
-
+  if (score > 0) score += (station.lines?.length || 0) * 10;
   return score;
 }
 
 // ─── StationInput ─────────────────────────────────────────────────────────────
 
-function StationInput({
-  value, onChange, placeholder, stations, icon,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  placeholder: string;
-  stations: Station[];
-  icon: React.ReactNode;
+function StationInput({ value, onChange, placeholder, stations, icon }: {
+  value: string; onChange: (v: string) => void; placeholder: string; stations: Station[]; icon: React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState(value);
   const ref = useRef<HTMLDivElement>(null);
 
-  // Only sync from parent when parent sets a real station name (not "")
   useEffect(() => { if (value) setQuery(value); }, [value]);
 
   const matches = useMemo(() => {
     if (!query.trim()) return [];
-    return stations
-      .map(s => ({ station: s, score: getSearchScore(s, query) }))
-      .filter(x => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .map(x => x.station)
-      .slice(0, 7);
+    return stations.map(s => ({ station: s, score: getSearchScore(s, query) }))
+      .filter(x => x.score > 0).sort((a, b) => b.score - a.score).map(x => x.station).slice(0, 7);
   }, [stations, query]);
 
   useEffect(() => {
-    const handler = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
-    };
+    const handler = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
   }, []);
@@ -922,37 +806,19 @@ function StationInput({
     <div ref={ref} className="relative">
       <div className="flex items-center gap-2 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2.5 focus-within:border-blue-500/50 transition-colors">
         <span className="shrink-0">{icon}</span>
-        <input
-          value={query}
-          onChange={e => { setQuery(e.target.value); setOpen(true); }}
-          onFocus={() => setOpen(true)}
-          placeholder={placeholder}
-          className="bg-transparent outline-none text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:text-slate-500 w-full"
-        />
-        {query && (
-          <button onClick={clear} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors shrink-0">
-            <X className="w-3.5 h-3.5" />
-          </button>
-        )}
+        <input value={query} onChange={e => { setQuery(e.target.value); setOpen(true); }} onFocus={() => setOpen(true)}
+          placeholder={placeholder} className="bg-transparent outline-none text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:text-slate-500 w-full" />
+        {query && <button onClick={clear} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors shrink-0"><X className="w-3.5 h-3.5" /></button>}
       </div>
       {open && matches.length > 0 && (
         <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden">
           {matches.map(s => (
-            <button
-              key={s.id}
+            <button key={s.id}
               className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
-              onMouseDown={e => {
-                e.preventDefault();
-                setQuery(s.name);
-                onChange(s.name);
-                setOpen(false);
-              }}
-            >
+              onMouseDown={e => { e.preventDefault(); setQuery(s.name); onChange(s.name); setOpen(false); }}>
               <Navigation2 className="w-3.5 h-3.5 text-slate-600 dark:text-slate-500 shrink-0" />
               <span className="flex-1 truncate">{s.name}</span>
-              <div className="flex gap-1 shrink-0">
-                {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
-              </div>
+              <div className="flex gap-1 shrink-0">{s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}</div>
             </button>
           ))}
         </div>
@@ -965,13 +831,10 @@ function StationInput({
 
 function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption; selected: boolean; onClick: () => void }) {
   return (
-    <button
-      onClick={onClick}
+    <button onClick={onClick}
       className={`w-full text-left rounded-xl border px-4 py-3 transition-all ${selected
         ? "bg-blue-600/20 border-blue-500/50 ring-1 ring-blue-500/30"
-        : "bg-slate-50 dark:bg-[#1e2433] border-slate-200 dark:border-white/8 hover:bg-slate-100 dark:bg-white/5 hover:border-white/15"
-        }`}
-    >
+        : "bg-slate-50 dark:bg-[#1e2433] border-slate-200 dark:border-white/8 hover:bg-slate-100 dark:hover:bg-white/5 hover:border-white/15"}`}>
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap mb-1.5">
@@ -982,7 +845,10 @@ function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption; selecte
               </span>
             ))}
           </div>
-          {opt.summary && <p className="text-xs text-slate-500 dark:text-slate-400 truncate">{opt.summary}</p>}
+          <div className="flex items-center gap-2 flex-wrap">
+            {opt.summary && <p className="text-xs text-slate-500 dark:text-slate-400 truncate">{opt.summary}</p>}
+            <RealtimeSourceBadge source={opt.realtime_source} />
+          </div>
         </div>
         <div className="text-right shrink-0">
           <div className="text-lg font-semibold text-slate-900 dark:text-white font-mono">{fmtMin(opt.duration_minutes)}</div>
@@ -995,8 +861,9 @@ function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption; selecte
         <span>{fmtDist(opt.distance_km)}</span>
         <span className="text-slate-600">·</span>
         <span className="flex items-center gap-1"><Leaf className="w-3 h-3 text-green-500/70" />{fmtCO2(opt.co2_grams)}</span>
-        {opt.n_transfers > 0 && (
-          <><span className="text-slate-600">·</span><span>{opt.n_transfers} corresp.</span></>
+        {opt.n_transfers > 0 && (<><span className="text-slate-600">·</span><span>{opt.n_transfers} corresp.</span></>)}
+        {opt.simulation && opt.simulation.total_wait_seconds > 0 && (
+          <><span className="text-slate-600">·</span><span className="text-amber-500">{Math.round(opt.simulation.total_wait_seconds / 60)} min attente</span></>
         )}
       </div>
     </button>
@@ -1015,28 +882,21 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
     <div className="flex gap-3">
       <div className="flex flex-col items-center shrink-0 w-3">
         <div className={`w-2.5 h-2.5 rounded-full mt-1 shrink-0 ${isTransit ? "bg-blue-400" : "bg-slate-600"}`} />
-        {!isLast && (
-          <div
-            className="w-0.5 flex-1 mt-1 bg-slate-200 dark:bg-white/10"
-            style={isTransit ? { backgroundColor: lineColor } : undefined}
-          />
-        )}
+        {!isLast && <div className="w-0.5 flex-1 mt-1 bg-slate-200 dark:bg-white/10" style={isTransit ? { backgroundColor: lineColor } : undefined} />}
       </div>
       <div className="flex-1 pb-4 min-w-0">
         <div className="flex items-center gap-1.5 mb-0.5">
           {step.departure_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.departure_time}</span>}
-          {!hideFromStation && (
-            <span className="text-sm font-medium text-slate-900 dark:text-white truncate">{step.from_station}</span>
-          )}
+          {!hideFromStation && <span className="text-sm font-medium text-slate-900 dark:text-white truncate">{step.from_station}</span>}
         </div>
 
         {isTransit && step.line && (
           <div className="flex flex-col gap-1 my-1.5">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <LineBadge line={step.line} size="md" />
               {step.destination && (
                 <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Direction : {step.destination}
+                  direction {step.destination}
                 </span>
               )}
               <span className="text-xs text-slate-500 dark:text-slate-400 ml-auto">
@@ -1048,20 +908,26 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
                 </button>
               )}
             </div>
+            {/* Attente au quai */}
+            {step.wait_minutes !== undefined && step.wait_minutes > 0 && (
+              <div className="flex items-center gap-1 text-[11px] text-amber-500">
+                <Clock className="w-3 h-3" />
+                <span>Attente {step.wait_minutes} min au quai</span>
+              </div>
+            )}
           </div>
         )}
 
         {step.type === "walk" && (
           <div className="text-xs text-slate-600 dark:text-slate-500 my-1.5">
-            À pied · {fmtMin(step.duration_minutes)}
-            {step.distance_km !== undefined && ` · ${fmtDist(step.distance_km)}`}
+            À pied · {fmtMin(step.duration_minutes)}{step.distance_km !== undefined && ` · ${fmtDist(step.distance_km)}`}
           </div>
         )}
 
         {step.type === "transfer" && (
           <div className="text-xs font-semibold text-slate-600 dark:text-slate-400 my-1.5 flex items-center gap-1.5">
             <ArrowLeftRight className="w-3.5 h-3.5" />
-            <span>Correspondance à pied · {fmtMin(step.duration_minutes)}</span>
+            <span>Correspondance · {fmtMin(step.duration_minutes)}</span>
           </div>
         )}
 
@@ -1069,8 +935,7 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
           <div className="ml-2 mb-2 space-y-0.5">
             {step.stops.slice(1, -1).map(s => (
               <div key={s} className="text-[11px] text-slate-600 dark:text-slate-500 flex items-center gap-1.5">
-                <div className="w-1 h-1 rounded-full bg-slate-600 shrink-0" />
-                {s}
+                <div className="w-1 h-1 rounded-full bg-slate-600 shrink-0" />{s}
               </div>
             ))}
           </div>
@@ -1079,8 +944,7 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
         {step.realtime_departures && step.realtime_departures.length > 0 && (
           <div className="flex gap-1.5 flex-wrap mb-2">
             {step.realtime_departures.slice(0, 3).map((d, i) => (
-              <span key={i} className={`inline-flex items-center gap-0.5 text-[11px] font-mono px-2 py-0.5 rounded ${d.delay_minutes > 1 ? "bg-red-900/40 text-red-400" : "bg-green-900/40 text-green-400"
-                }`}>
+              <span key={i} className={`inline-flex items-center gap-0.5 text-[11px] font-mono px-2 py-0.5 rounded ${d.delay_minutes > 1 ? "bg-red-900/40 text-red-400" : "bg-green-900/40 text-green-400"}`}>
                 {d.time}{d.delay_minutes > 0 && <span className="ml-0.5">+{d.delay_minutes}′</span>}
               </span>
             ))}
@@ -1100,12 +964,9 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
 
 // ─── NetworkPanel ─────────────────────────────────────────────────────────────
 
-function NetworkPanel({ info, loading, onRefresh }: {
-  info: NetworkInfo | null; loading: boolean; onRefresh: () => void;
-}) {
+function NetworkPanel({ info, loading, onRefresh }: { info: NetworkInfo | null; loading: boolean; onRefresh: () => void }) {
   const statusColor = info?.status === "ok" ? "#4ade80" : info?.status === "degraded" ? "#facc15" : "#f87171";
   const statusLabel = info?.status === "ok" ? "Connexe" : info?.status === "degraded" ? "Dégradé" : "Indisponible";
-
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between">
@@ -1119,22 +980,20 @@ function NetworkPanel({ info, loading, onRefresh }: {
           <Loader2 className="w-4 h-4 animate-spin" /><span>Chargement…</span>
         </div>
       ) : info ? (
-        <>
-          <div className="grid grid-cols-2 gap-2">
-            <StatCell value={info.n_nodes.toLocaleString()} label="Stations" />
-            <StatCell value={info.n_edges.toLocaleString()} label="Connexions" />
-            <StatCell value={String(info.n_lines)} label="Lignes" />
-            <div className="bg-slate-50 dark:bg-[#1e2433] rounded-lg p-3 border border-slate-200 dark:border-white/8">
-              <div className="flex items-center gap-1.5">
-                <div className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: statusColor }} />
-                <span className="text-sm font-bold text-slate-900 dark:text-white">{statusLabel}</span>
-              </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                {info.connected_components === 1 ? "1 composante" : `${info.connected_components ?? "?"} composantes`}
-              </div>
+        <div className="grid grid-cols-2 gap-2">
+          <StatCell value={info.n_nodes.toLocaleString()} label="Stations" />
+          <StatCell value={info.n_edges.toLocaleString()} label="Connexions" />
+          <StatCell value={String(info.n_lines)} label="Lignes" />
+          <div className="bg-slate-50 dark:bg-[#1e2433] rounded-lg p-3 border border-slate-200 dark:border-white/8">
+            <div className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: statusColor }} />
+              <span className="text-sm font-bold text-slate-900 dark:text-white">{statusLabel}</span>
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              {info.connected_components === 1 ? "1 composante" : `${info.connected_components ?? "?"} composantes`}
             </div>
           </div>
-        </>
+        </div>
       ) : (
         <div className="text-xs text-slate-600 dark:text-slate-500 flex items-center gap-1.5 py-2">
           <WifiOff className="w-3.5 h-3.5" /> Données réseau indisponibles
@@ -1158,50 +1017,43 @@ function StatCell({ value, label }: { value: string; label: string }) {
 type SidebarView = "search" | "network";
 
 export default function App() {
-  const [isDarkMode, setIsDarkMode] = useState(false);
-  const [stations, setStations] = useState<Station[]>([]);
-  const [edges, setEdges] = useState<GraphEdge[]>([]);
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
+  const [isDarkMode, setIsDarkMode]     = useState(false);
+  const [stations, setStations]         = useState<Station[]>([]);
+  const [edges, setEdges]               = useState<GraphEdge[]>([]);
+  const [from, setFrom]                 = useState("");
+  const [to, setTo]                     = useState("");
   const [departureTime, setDepartureTime] = useState("");
-  const [showDepTime, setShowDepTime] = useState(false);
-  const [options, setOptions] = useState<RouteOption[] | null>(null);
-  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  const [routeDetail, setRouteDetail] = useState<RouteDetail | null>(null);
-  const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [showDepTime, setShowDepTime]   = useState(false);
+  const [options, setOptions]           = useState<RouteOption[] | null>(null);
+  const [selectedIdx, setSelectedIdx]   = useState<number | null>(null);
+  const [routeDetail, setRouteDetail]   = useState<RouteDetail | null>(null);
+  const [networkInfo, setNetworkInfo]   = useState<NetworkInfo | null>(null);
+  const [loading, setLoading]           = useState(false);
   const [networkLoading, setNetworkLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [backendOk, setBackendOk] = useState<boolean | null>(null);
-  const [sidebarView, setSidebarView] = useState<SidebarView>("search");
+  const [error, setError]               = useState<string | null>(null);
+  const [backendOk, setBackendOk]       = useState<boolean | null>(null);
+  const [sidebarView, setSidebarView]   = useState<SidebarView>("search");
   const [expandedSteps, setExpandedSteps] = useState<Set<number>>(new Set());
+
+  // Ref pour le polling refresh — stocke l'intervalle sans déclencher de re-render
+  const refreshIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const deduplicatedStations = useMemo(() => {
     const map = new Map<string, Station>();
     stations.forEach(s => {
       if (!s || !s.name) return;
       const line = s.lines?.[0] || "";
-      const key = `${s.name}::${line}`;
-      const existing = map.get(key);
-      if (!existing) {
-        map.set(key, {
-          id: s.id, // Keep the node_id
-          name: s.name,
-          lat: s.lat,
-          lon: s.lon,
-          lines: [line]
-        });
-      }
+      const key  = `${s.name}::${line}`;
+      if (!map.has(key)) map.set(key, { id: s.id, name: s.name, lat: s.lat, lon: s.lon, lines: [line] });
     });
     return Array.from(map.values());
   }, [stations]);
 
-  // Bootstrap: check backend, load stations + edges
+  // Bootstrap: vérifier le backend, charger stations + edges
   useEffect(() => {
     api.stations()
       .then(data => { setStations(data); setBackendOk(true); })
       .catch(() => { setBackendOk(false); setStations(DEMO_STATIONS); });
-
     api.edges()
       .then(data => setEdges(data))
       .catch(() => setEdges(DEMO_EDGES));
@@ -1209,13 +1061,9 @@ export default function App() {
 
   const loadNetworkInfo = useCallback(async () => {
     setNetworkLoading(true);
-    try {
-      setNetworkInfo(await api.connectivity());
-    } catch {
-      setNetworkInfo(backendOk === false ? DEMO_NETWORK : null);
-    } finally {
-      setNetworkLoading(false);
-    }
+    try { setNetworkInfo(await api.connectivity()); }
+    catch { setNetworkInfo(backendOk === false ? DEMO_NETWORK : null); }
+    finally { setNetworkLoading(false); }
   }, [backendOk]);
 
   useEffect(() => {
@@ -1228,6 +1076,7 @@ export default function App() {
     setSelectedIdx(null);
     setError(null);
     setExpandedSteps(new Set());
+    if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
   }, []);
 
   const search = useCallback(async () => {
@@ -1238,6 +1087,7 @@ export default function App() {
     setRouteDetail(null);
     setSelectedIdx(null);
     setExpandedSteps(new Set());
+    if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
     try {
       if (!backendOk) {
         await new Promise(r => setTimeout(r, 500));
@@ -1257,6 +1107,7 @@ export default function App() {
     setSelectedIdx(idx);
     setRouteDetail(null);
     setExpandedSteps(new Set());
+    if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
     try {
       if (!backendOk) {
         await new Promise(r => setTimeout(r, 300));
@@ -1265,29 +1116,45 @@ export default function App() {
         setRouteDetail(await api.route(from, to, idx, departureTime || undefined, stations));
       }
     } catch (e: any) {
-      console.error(e);
       setError("Impossible de charger le détail du trajet : " + (e?.message || String(e)));
     }
   }, [from, to, departureTime, backendOk, stations]);
 
+  // Polling refresh toutes les 30s quand un détail est affiché
+  useEffect(() => {
+    if (!routeDetail || !backendOk) return;
+
+    const doRefresh = async () => {
+      try {
+        const refreshed = await api.refresh(from, to, routeDetail.option_index, departureTime || undefined, stations);
+        // Mise à jour silencieuse : pas de loader, on garde l'ancien état si ça échoue
+        setRouteDetail(prev => prev ? { ...refreshed, option_index: prev.option_index } : null);
+      } catch {
+        // Échec silencieux — on conserve l'état actuel
+      }
+    };
+
+    refreshIntervalRef.current = setInterval(doRefresh, REFRESH_INTERVAL_MS);
+    return () => {
+      if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
+    };
+  // On dépend uniquement de option_index pour ne pas relancer le polling à chaque refresh silencieux
+  }, [routeDetail?.option_index, backendOk]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const swap = () => { const t = from; setFrom(to); setTo(t); };
   const toggleStep = (i: number) => setExpandedSteps(prev => {
-    const n = new Set(prev);
-    n.has(i) ? n.delete(i) : n.add(i);
-    return n;
+    const n = new Set(prev); n.has(i) ? n.delete(i) : n.add(i); return n;
   });
 
   const selectedLines = options?.find(o => o.option_index === selectedIdx)?.lines ?? [];
 
   return (
-    <div
-      className={`flex h-screen overflow-hidden ${isDarkMode ? 'dark' : ''}`}
-      style={{ fontFamily: "Inter, system-ui, sans-serif", background: isDarkMode ? "#0e1118" : "#f8fafc" }}
-    >
+    <div className={`flex h-screen overflow-hidden ${isDarkMode ? "dark" : ""}`}
+      style={{ fontFamily: "Inter, system-ui, sans-serif", background: isDarkMode ? "#0e1118" : "#f8fafc" }}>
+
       {/* ── Sidebar ── */}
-      <aside
-        className="w-[360px] shrink-0 flex flex-col overflow-hidden border-r bg-white dark:bg-[#12151e] border-slate-200 dark:border-white/8"
-      >
+      <aside className="w-[360px] shrink-0 flex flex-col overflow-hidden border-r bg-white dark:bg-[#12151e] border-slate-200 dark:border-white/8">
+
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b shrink-0 border-slate-200 dark:border-white/8">
           <div className="flex items-center gap-2.5">
@@ -1297,102 +1164,68 @@ export default function App() {
             <span className="font-semibold text-slate-900 dark:text-white text-[15px] tracking-tight">Paris Go</span>
           </div>
           <div className="flex items-center gap-0.5">
-            <button
-              onClick={() => setSidebarView("search")}
+            <button onClick={() => setSidebarView("search")}
               className={`p-1.5 rounded-md transition-colors ${sidebarView === "search" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300"}`}
-              title="Recherche"
-            >
-              <MapIcon className="w-4 h-4" />
-            </button>
-            <button
-              onClick={() => setSidebarView("network")}
+              title="Recherche"><MapIcon className="w-4 h-4" /></button>
+            <button onClick={() => setSidebarView("network")}
               className={`p-1.5 rounded-md transition-colors ${sidebarView === "network" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300"}`}
-              title="Réseau"
-            >
-              <Network className="w-4 h-4" />
-            </button>
+              title="Réseau"><Network className="w-4 h-4" /></button>
             <div className="w-px h-4 bg-slate-200 dark:bg-white/10 mx-1" />
-            <button
-              onClick={() => setIsDarkMode(!isDarkMode)}
+            <button onClick={() => setIsDarkMode(!isDarkMode)}
               className="p-1.5 rounded-md transition-colors text-slate-600 dark:text-slate-500 hover:text-slate-900 dark:text-white hover:bg-slate-200 dark:hover:bg-white/10"
-              title={isDarkMode ? "Passer au thème clair" : "Passer au thème sombre"}
-            >
+              title={isDarkMode ? "Thème clair" : "Thème sombre"}>
               {isDarkMode ? <Sun className="w-4 h-4 text-yellow-500" /> : <Moon className="w-4 h-4" />}
             </button>
           </div>
         </div>
 
         {/* Content */}
-        <div
-          className="flex-1 overflow-y-auto px-4 py-4 space-y-4"
-          style={{ scrollbarWidth: "thin", scrollbarColor: "isDarkMode ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)' transparent" }}
-        >
-          {/* Offline notice */}
+        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4" style={{ scrollbarWidth: "thin" }}>
+
           {backendOk === false && (
             <div className="flex items-center gap-2 px-3 py-2.5 bg-amber-900/20 border border-amber-500/20 rounded-lg text-xs text-amber-400">
-              <WifiOff className="w-3.5 h-3.5 shrink-0" />
-              <span>Backend hors ligne — mode démo activé</span>
+              <WifiOff className="w-3.5 h-3.5 shrink-0" /><span>Backend hors ligne — mode démo activé</span>
             </div>
           )}
 
           {sidebarView === "search" && (
             <>
-              {/* Form */}
+              {/* Formulaire */}
               <div className="space-y-2">
-                <StationInput
-                  value={from}
-                  onChange={v => { setFrom(v); if (options) reset(); }}
-                  placeholder="Station de départ"
-                  stations={deduplicatedStations}
-                  icon={<div className="w-2 h-2 rounded-full bg-green-400" />}
-                />
+                <StationInput value={from} onChange={v => { setFrom(v); if (options) reset(); }}
+                  placeholder="Station de départ" stations={deduplicatedStations}
+                  icon={<div className="w-2 h-2 rounded-full bg-green-400" />} />
                 <div className="flex items-center gap-2">
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
-                  <button
-                    onClick={swap}
-                    className="p-1.5 rounded-md bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:bg-white/10 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:text-white transition-colors"
-                  >
+                  <button onClick={swap} className="p-1.5 rounded-md bg-slate-100 dark:bg-white/5 hover:bg-slate-200 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:text-white transition-colors">
                     <ArrowLeftRight className="w-3.5 h-3.5" />
                   </button>
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
                 </div>
-                <StationInput
-                  value={to}
-                  onChange={v => { setTo(v); if (options) reset(); }}
-                  placeholder="Station d'arrivée"
-                  stations={deduplicatedStations}
-                  icon={<div className="w-2 h-2 rounded-full bg-red-400" />}
-                />
+                <StationInput value={to} onChange={v => { setTo(v); if (options) reset(); }}
+                  placeholder="Station d'arrivée" stations={deduplicatedStations}
+                  icon={<div className="w-2 h-2 rounded-full bg-red-400" />} />
 
                 <div>
-                  <button
-                    onClick={() => setShowDepTime(v => !v)}
-                    className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1"
-                  >
+                  <button onClick={() => setShowDepTime(v => !v)}
+                    className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1">
                     <Clock className="w-3 h-3" />
                     {showDepTime ? "Retirer l'heure" : "Heure de départ"}
                   </button>
                   {showDepTime && (
-                    <input
-                      type="time"
-                      value={departureTime}
-                      onChange={e => setDepartureTime(e.target.value)}
-                      className="mt-1.5 w-full bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-white outline-none focus:border-blue-500/50 transition-colors font-mono"
-                    />
+                    <input type="time" value={departureTime} onChange={e => setDepartureTime(e.target.value)}
+                      className="mt-1.5 w-full bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-white outline-none focus:border-blue-500/50 transition-colors font-mono" />
                   )}
                 </div>
 
-                <button
-                  onClick={search}
-                  disabled={!from || !to || loading}
-                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#0066cc] dark:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white"
-                >
+                <button onClick={search} disabled={!from || !to || loading}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#0066cc] dark:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
                   {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
                   {loading ? "Recherche…" : "Rechercher"}
                 </button>
               </div>
 
-              {/* Error */}
+              {/* Erreur */}
               {error && (
                 <div className="flex items-start gap-2.5 px-3 py-3 bg-red-900/20 border border-red-500/20 rounded-lg">
                   <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
@@ -1400,7 +1233,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* No results */}
+              {/* Pas de résultats */}
               {options !== null && options.length === 0 && !error && (
                 <div className="text-center py-8">
                   <p className="text-slate-600 dark:text-slate-500 text-sm">Aucun trajet disponible</p>
@@ -1408,7 +1241,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* Route options */}
+              {/* Liste des options */}
               {options && options.length > 0 && !routeDetail && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
@@ -1420,24 +1253,17 @@ export default function App() {
                     </button>
                   </div>
                   {options.map(opt => (
-                    <RouteOptionCard
-                      key={opt.option_index}
-                      opt={opt}
-                      selected={selectedIdx === opt.option_index}
-                      onClick={() => selectOption(opt.option_index)}
-                    />
+                    <RouteOptionCard key={opt.option_index} opt={opt} selected={selectedIdx === opt.option_index} onClick={() => selectOption(opt.option_index)} />
                   ))}
                 </div>
               )}
 
-              {/* Route detail */}
+              {/* Détail du trajet sélectionné */}
               {routeDetail && (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <button
-                      onClick={() => { setRouteDetail(null); setSelectedIdx(null); }}
-                      className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors"
-                    >
+                    <button onClick={() => { setRouteDetail(null); setSelectedIdx(null); }}
+                      className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors">
                       ← Options
                     </button>
                     <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -1445,12 +1271,12 @@ export default function App() {
                       <span>·</span>
                       <span>{fmtDist(routeDetail.distance_km)}</span>
                       <span>·</span>
-                      <span className="flex items-center gap-1">
-                        <Leaf className="w-3 h-3 text-green-500/70" />{fmtCO2(routeDetail.co2_grams)}
-                      </span>
+                      <span className="flex items-center gap-1"><Leaf className="w-3 h-3 text-green-500/70" />{fmtCO2(routeDetail.co2_grams)}</span>
+                      <RealtimeSourceBadge source={routeDetail.realtime_source} />
                     </div>
                   </div>
 
+                  {/* Résumé horaire */}
                   {routeDetail.departure_time && routeDetail.arrival_time && (
                     <div className="flex items-center gap-2 px-3 py-3 bg-slate-50 dark:bg-[#1e2433] rounded-xl border border-slate-200 dark:border-white/8">
                       <div className="flex-1 text-center">
@@ -1468,18 +1294,34 @@ export default function App() {
                     </div>
                   )}
 
+                  {/* Résumé attentes/correspondances si simulation disponible */}
+                  {routeDetail.simulation && (routeDetail.simulation.total_wait_seconds > 0 || routeDetail.simulation.total_transfer_seconds > 0) && (
+                    <div className="flex gap-2 text-[11px] text-slate-500 dark:text-slate-400 px-1">
+                      {routeDetail.simulation.total_wait_seconds > 0 && (
+                        <span className="flex items-center gap-1 text-amber-500">
+                          <Clock className="w-3 h-3" />{Math.round(routeDetail.simulation.total_wait_seconds / 60)} min attente
+                        </span>
+                      )}
+                      {routeDetail.simulation.total_transfer_seconds > 0 && (
+                        <span className="flex items-center gap-1">
+                          <ArrowLeftRight className="w-3 h-3" />{Math.round(routeDetail.simulation.total_transfer_seconds / 60)} min corresp.
+                        </span>
+                      )}
+                      {routeDetail.simulation.is_fallback && (
+                        <span className="flex items-center gap-1 text-amber-400">
+                          <AlertCircle className="w-3 h-3" />Horaires planifiés
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Étapes */}
                   <div className="bg-slate-100 dark:bg-[#1a1e2b] rounded-xl border border-slate-200 dark:border-white/8 px-4 pt-3 pb-1">
                     {routeDetail.steps.map((step, i) => {
                       const hideFromStation = i > 0 && step.from_station === routeDetail.steps[i - 1].from_station;
                       return (
-                        <RouteStepItem
-                          key={i}
-                          step={step}
-                          isLast={i === routeDetail.steps.length - 1}
-                          expanded={expandedSteps.has(i)}
-                          onToggle={() => toggleStep(i)}
-                          hideFromStation={hideFromStation}
-                        />
+                        <RouteStepItem key={i} step={step} isLast={i === routeDetail.steps.length - 1}
+                          expanded={expandedSteps.has(i)} onToggle={() => toggleStep(i)} hideFromStation={hideFromStation} />
                       );
                     })}
                   </div>
@@ -1500,9 +1342,7 @@ export default function App() {
         </div>
 
         {/* Footer */}
-        <div
-          className="px-4 py-3 border-t text-[11px] text-slate-600 flex items-center justify-between shrink-0 border-slate-200 dark:border-white/8"
-        >
+        <div className="px-4 py-3 border-t text-[11px] text-slate-600 flex items-center justify-between shrink-0 border-slate-200 dark:border-white/8">
           <span>Paris Go</span>
           <span className="flex items-center gap-1.5">
             <span className={`w-1.5 h-1.5 rounded-full ${backendOk === null ? "bg-yellow-500 animate-pulse" : backendOk ? "bg-green-500" : "bg-red-500"}`} />
@@ -1511,26 +1351,25 @@ export default function App() {
         </div>
       </aside>
 
-      {/* ── Map ── */}
+      {/* ── Carte ── */}
       <main className="flex-1 relative overflow-hidden">
         <CustomMap route={routeDetail} stations={deduplicatedStations} rawStations={stations} edges={edges} isDarkMode={isDarkMode} />
 
-        {/* Floating summary pill */}
+        {/* Pill de résumé flottante */}
         {routeDetail && (
           <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[1000] pointer-events-none">
-            <div
-              className="flex items-center gap-3 px-4 py-2.5 rounded-full shadow-2xl text-sm font-medium text-slate-900 dark:text-white border border-slate-200 dark:border-white/10"
-              style={{ background: isDarkMode ? "rgba(18,21,30,0.92)" : "rgba(255,255,255,0.92)", backdropFilter: "blur(8px)" }}
-            >
+            <div className="flex items-center gap-3 px-4 py-2.5 rounded-full shadow-2xl text-sm font-medium text-slate-900 dark:text-white border border-slate-200 dark:border-white/10"
+              style={{ background: isDarkMode ? "rgba(18,21,30,0.92)" : "rgba(255,255,255,0.92)", backdropFilter: "blur(8px)" }}>
               <span className="font-mono">{routeDetail.departure_time} → {routeDetail.arrival_time}</span>
-              <span className="text-slate-900 dark:text-slate-300 dark:text-white/25">|</span>
+              <span className="text-slate-400 dark:text-white/25">|</span>
               <div className="flex items-center gap-1">
                 {selectedLines.map((l, i) => <LineBadge key={i} line={l} size="sm" />)}
               </div>
-              <span className="text-slate-900 dark:text-slate-300 dark:text-white/25">|</span>
+              <span className="text-slate-400 dark:text-white/25">|</span>
               <span className="text-green-400 flex items-center gap-1">
                 <Leaf className="w-3.5 h-3.5" />{fmtCO2(routeDetail.co2_grams)}
               </span>
+              <RealtimeSourceBadge source={routeDetail.realtime_source} />
             </div>
           </div>
         )}
