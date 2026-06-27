@@ -6,46 +6,52 @@ Backend FastAPI du projet Paris'Go. Ce module constitue le moteur de calcul d'it
 
 Le backend est structuré de manière modulaire :
 
-| Fichier | Rôle |
-| :--- | :--- |
-| `main.py` | Point d'entrée FastAPI, configuration CORS, routes HTTP et gestion du cycle de vie (`lifespan`). |
-| `bootstrap.py` | Initialisation : chargement du cache GTFS et construction du graphe en mémoire. |
-| `gtfs_service.py` | Gestion du cache local, téléchargement des données, validation des mises à jour (`Last-Modified`). |
-| `graph_builder.py` | Construction du graphe (nœuds/arêtes), calcul des poids et gestion des options de trajet. |
-| `route_service.py` | Composition des réponses JSON d'itinéraires (formatage des legs, temps, CO2). |
-| `realtime_api.py` | Connecteur vers les API externes (IDFM/PRIM) pour les départs en temps réel. |
-| `temporal_routing.py` | Cœur algorithmique : routage temporel, calcul des correspondances et attentes. |
-| `schemas.py` | Définition des modèles de données Pydantic (validation des entrées/sorties). |
+- `main.py` : point d'entrée FastAPI, routes HTTP et démarrage via `lifespan`
+- `bootstrap.py` : chargement initial du GTFS et construction du graphe
+- `gtfs_service.py` : cache local, téléchargement GTFS, validation du `Last-Modified`
+- `graph_builder.py` : construction du graphe métro, poids des arêtes, options d'itinéraires
+- `route_service.py` : composition des réponses d'itinéraire
+- `realtime_api.py` : récupération des départs temps réel IDFM/PRIM
+- `temporal_routing.py` : briques de routage temporel et calcul des correspondances à pied
 
-## Fonctionnalités Implémentées
+### Ce qui est déjà en place
 
-- **Moteur Temporel :** Calcul d'itinéraires (Dijkstra) prenant en compte l'heure de départ réelle et les horaires GTFS.
-- **Cache Intelligent :** Stockage local des données GTFS (`data/`) avec vérification de fraîcheur automatique.
-- **Calculs Avancés :**
-  - Correspondances à pied (vitesse moyenne 4 km/h).
-  - Empreinte carbone (`3.8 gCO2e / voyageur-km`).
-  - Vérification de la connexité du réseau.
-- **API RESTful :** Endpoints documentés (Swagger/ReDoc) pour les stations, trajets et outils réseau.
+- Démarrage FastAPI avec `lifespan`
+- Cache GTFS local unifié
+- Chargement du graphe métro depuis les données GTFS et cache pickle du graphe
+- Endpoints pour stations, arêtes, connectivité, départs temps réel et itinéraires
+- Plusieurs options de trajet via `/api/route/options`
+- Paramètre `departure_time` accepté sur `/api/route`
+- Routage temporel réel basé sur les horaires GTFS, les `service_id` actifs et le prochain départ disponible
+- Calcul des correspondances à pied à partir des coordonnées géographiques avec une vitesse moyenne de 4 km/h
+- Calcul de l'empreinte carbone des trajets avec la valeur IDFM métro de `3.8 gCO2e / voyageur-km`
+- Tests unitaires ciblés sur le moteur temporel
 
-## Installation & Démarrage (Linux/Unix)
+### Ce qui a été validé
 
-### 1. Prérequis
-Assurez-vous d'avoir Python 3.8+ et `pip` installés.
-```bash
-python3 --version
-pip3 --version
-```
+- `python -m py_compile` passe sur les modules backend principaux
+- Le backend démarre via `uvicorn main:app --reload`
+- L'endpoint `/api/connectivity` répond correctement sur le serveur en local
+- Les tests `tests/test_temporal_routing.py` passent
 
-### 2. Clonage et Préparation
-```bash
-# Se placer dans le dossier du backend
-cd Version2_Version3/backend
+### Limites connues / suites à faire
 
-# Création de l'environnement virtuel (Recommandé pour isoler les dépendances)
-python3 -m venv .venv
+Le moteur a maintenant une base temporelle fonctionnelle, mais il reste des améliorations utiles:
 
-# Activation de l'environnement
-source .venv/bin/activate
+- exposer dans la réponse `/api/route` le détail des legs temporels et les horaires estimés
+- enrichir encore la logique de correspondance avec `transfers.txt` quand une correspondance explicite existe
+- ajouter des tests d'intégration API sur `/api/route` avec `departure_time`
+- mieux documenter les cas où une station n'est pas trouvée ou où le graphe ne contient pas de chemin
+- alléger certains logs de bootstrap si l'on veut une sortie console plus propre
+
+## Installation
+
+### 1. Créer un environnement Python
+
+```powershell
+cd Version2_Version3\backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 ```
 
 ### 3. Installation des dépendances

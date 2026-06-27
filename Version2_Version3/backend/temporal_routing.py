@@ -365,6 +365,10 @@ def _weekday_column(service_date: date) -> str:
 
 
 def get_active_service_ids(graph_data: dict, service_date: date) -> set[str]:
+    cache_key = f"_active_services_{service_date.strftime('%Y%m%d')}"
+    if cache_key in graph_data:
+        return graph_data[cache_key]
+
     trips_df = graph_data.get("trips")
     if trips_df is None or trips_df.empty or "service_id" not in trips_df.columns:
         return set()
@@ -399,7 +403,9 @@ def get_active_service_ids(graph_data: dict, service_date: date) -> set[str]:
         else:
             active_service_ids = (base_service_ids | added) - removed
 
-    return active_service_ids or base_service_ids
+    result = active_service_ids or base_service_ids
+    graph_data[cache_key] = result
+    return result
 
 
 def _build_segment_schedule_index(graph_data: dict) -> dict[tuple[str, str, str], list[dict]]:
@@ -480,16 +486,13 @@ def _find_next_scheduled_leg_impl(
         return None
 
     search_dates = [current_time.date() + timedelta(days=offset) for offset in range(0, 4)]
-    best_choice: dict | None = None
 
     for service_date in search_dates:
         candidate_choice = _select_leg_for_service_date(graph_data, candidates, service_date, current_time)
-        if candidate_choice is not None and (
-            best_choice is None or candidate_choice["departure_time"] < best_choice["departure_time"]
-        ):
-            best_choice = candidate_choice
+        if candidate_choice is not None:
+            return candidate_choice
 
-    return best_choice
+    return None
 
 
 def _select_leg_for_service_date(
@@ -498,22 +501,40 @@ def _select_leg_for_service_date(
     service_date: date,
     current_time: datetime,
 ) -> dict | None:
-    active_service_ids = get_active_service_ids(graph_data, service_date)
-    best_choice: dict | None = None
+    # Service dates in the past relative to current_time can't contain future departures
+    if service_date < current_time.date():
+        return None
 
-    for candidate in candidates:
+    active_service_ids = get_active_service_ids(graph_data, service_date)
+
+    # Convert current_time to seconds since midnight of service_date in UTC
+    service_midnight = datetime.combine(service_date, datetime.min.time(), tzinfo=timezone.utc)
+    current_seconds = int((current_time - service_midnight).total_seconds())
+
+    # Binary search to find the first candidate with departure_seconds >= current_seconds
+    low = 0
+    high = len(candidates)
+    while low < high:
+        mid = (low + high) // 2
+        if candidates[mid]["departure_seconds"] < current_seconds:
+            low = mid + 1
+        else:
+            high = mid
+
+    for i in range(low, len(candidates)):
+        candidate = candidates[i]
         if active_service_ids and candidate["service_id"] not in active_service_ids:
             continue
 
-        departure_dt = _service_datetime(service_date, candidate["departure_seconds"])
+        departure_dt = service_midnight + timedelta(seconds=candidate["departure_seconds"])
         if departure_dt < current_time:
             continue
 
-        arrival_dt = _service_datetime(service_date, candidate["arrival_seconds"])
+        arrival_dt = service_midnight + timedelta(seconds=candidate["arrival_seconds"])
         if arrival_dt < departure_dt:
             arrival_dt += timedelta(days=1)
 
-        choice = {
+        return {
             "trip_id": candidate["trip_id"],
             "service_id": candidate["service_id"],
             "direction_id": candidate["direction_id"],
@@ -523,10 +544,7 @@ def _select_leg_for_service_date(
             "travel_time_seconds": int((arrival_dt - departure_dt).total_seconds()),
         }
 
-        if best_choice is None or choice["departure_time"] < best_choice["departure_time"]:
-            best_choice = choice
-
-    return best_choice
+    return None
 
 
 def _find_next_scheduled_leg(
@@ -688,3 +706,18 @@ def temporal_shortest_path_by_name(
 
     return best_result
 
+
+def warmup_schedule_index(graph_data: dict) -> None:
+    """
+    Pré-construit l'index des horaires GTFS au démarrage du serveur.
+
+    Appeler cette fonction dans le lifespan de l'application pour éviter
+    toute latence lors du premier appel à une route avec correspondances.
+    """
+    import time as _time
+    print("[STARTUP] Pré-construction de l'index des horaires GTFS...")
+    t0 = _time.perf_counter()
+    index = _build_segment_schedule_index(graph_data)
+    elapsed = _time.perf_counter() - t0
+    n_segments = len(index)
+    print(f"[STARTUP] Index horaires prêt : {n_segments} segments en {elapsed:.1f}s")

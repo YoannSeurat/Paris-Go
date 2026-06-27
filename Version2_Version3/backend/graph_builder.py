@@ -316,6 +316,8 @@ def build_line_edges(
                 f"destination_dir{direction_id}": info["destination"],
                 "destination":  info["destination"],
                 "direction_id": direction_id,
+                f"destination_{node_u}_{node_v}": info["destination"],
+                f"direction_id_{node_u}_{node_v}": direction_id,
             }
         else:
             # Deuxième sens : moyenne des poids, on ajoute la destination
@@ -324,6 +326,8 @@ def build_line_edges(
             existing["weight"]      = avg_w
             existing["base_weight"] = avg_w
             existing[f"destination_dir{direction_id}"] = info["destination"]
+            existing[f"destination_{node_u}_{node_v}"] = info["destination"]
+            existing[f"direction_id_{node_u}_{node_v}"] = direction_id
 
     for (node_u, node_v, _), attrs in canonical.items():
         graph.add_edge(node_u, node_v, **attrs)
@@ -557,23 +561,59 @@ def _enumerate_path_candidates(
     target_nodes: list[str],
     max_options: int,
 ) -> list[tuple[int, list[str]]]:
-    """Collecte les meilleurs chemins candidats entre toutes les combinaisons de nœuds."""
-    candidates: list[tuple[int, list[str]]] = []
-    seen: set[tuple[str, ...]] = set()
+    """Collecte les meilleurs chemins candidats en utilisant la méthode de pénalité (très rapide)."""
+    if not source_nodes or not target_nodes:
+        return []
 
-    for source_id in source_nodes:
-        for target_id in target_nodes:
-            try:
-                path_iter = nx.shortest_simple_paths(graph, source_id, target_id, weight="weight")
-            except nx.NetworkXNoPath:
-                continue
+    candidates = []
+    seen = set()
+    original_weights = {}
 
-            for path in islice(path_iter, max_options):
-                path_key = tuple(path)
-                if path_key in seen:
+    for _ in range(max_options):
+        best_path = None
+        best_weight = float('inf')
+
+        # Trouver le chemin le plus court actuel entre toutes les combinaisons de nœuds
+        for s in source_nodes:
+            for d in target_nodes:
+                try:
+                    path = nx.shortest_path(graph, source=s, target=d, weight="weight")
+                    weight = nx.path_weight(graph, path, weight="weight")
+                    if weight < best_weight:
+                        best_weight = weight
+                        best_path = path
+                except nx.NetworkXNoPath:
                     continue
-                seen.add(path_key)
-                candidates.append((int(nx.path_weight(graph, path, weight="weight")), path))
+
+        if best_path is None:
+            break
+
+        # Convert path to physical signature (sequence of station name + line name) to filter out duplicate routes
+        physical_signature = []
+        for node in best_path:
+            node_data = graph.nodes[node]
+            physical_signature.append((node_data.get("station_name", ""), node_data.get("line_name", "")))
+        sig_key = tuple(physical_signature)
+
+        if sig_key not in seen:
+            seen.add(sig_key)
+            candidates.append((int(best_weight), best_path))
+
+        if len(candidates) >= max_options:
+            break
+
+        # Pénaliser les arêtes du chemin trouvé pour encourager d'autres alternatives
+        for u, v in zip(best_path[:-1], best_path[1:]):
+            edge_key = (min(u, v), max(u, v))
+            if edge_key not in original_weights:
+                original_weights[edge_key] = graph[u][v].get("weight", 1)
+            # Ajoute une pénalité de 30 minutes (1800 secondes)
+            graph[u][v]["weight"] = original_weights[edge_key] + 1800
+
+    # Restaurer les poids d'origine
+    for (u, v), original_weight in original_weights.items():
+        if graph.has_edge(u, v):
+            graph[u][v]["weight"] = original_weight
 
     candidates.sort(key=lambda item: item[0])
     return candidates[:max_options]
@@ -615,6 +655,8 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
         "route_id":     str,
         "stop_id":      str,
         "node_id":      str,
+        "lat":          float | None,
+        "lon":          float | None,
         "edge_type":    "travel" | "transfer" | None,  # None pour le départ
         "weight":       int | None,
         "destination":  str | None,   # direction affichée (arêtes travel)
@@ -630,6 +672,8 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
             "route_id":     data["route_id"],
             "stop_id":      data["stop_id"],
             "node_id":      node_id,
+            "lat":          data.get("lat"),
+            "lon":          data.get("lon"),
             "edge_type":    None,
             "weight":       None,
             "destination":  None,
@@ -639,8 +683,10 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
             edge = graph[path[i - 1]][node_id]
             step["edge_type"]    = edge.get("edge_type")
             step["weight"]       = edge.get("weight", 0)
-            step["destination"]  = edge.get("destination")
-            step["direction_id"] = edge.get("direction_id")
+            oriented_dest = edge.get(f"destination_{path[i - 1]}_{node_id}")
+            oriented_dir  = edge.get(f"direction_id_{path[i - 1]}_{node_id}")
+            step["destination"]  = oriented_dest if oriented_dest is not None else edge.get("destination")
+            step["direction_id"] = oriented_dir if oriented_dir is not None else edge.get("direction_id")
         steps.append(step)
     return steps
 

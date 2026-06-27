@@ -12,14 +12,21 @@ from graph_builder import find_line_intersections, get_route_short_name
 from realtime_api import fetch_realtime_departures
 from route_service import build_route_options_response, build_route_response
 from schemas import ConnectivityResponse, EdgeOut, RealtimeDepartureOut, RouteOptionsResponse, RouteResponse, StationNodeOut
+from temporal_routing import warmup_schedule_index
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import asyncio, concurrent.futures
     metro_graph, gtfs_last_modified, graph_data = build_metro_graph()
     app.state.metro_graph = metro_graph
     app.state.metro_gtfs_last_modified = gtfs_last_modified
     app.state.graph_data = graph_data
+    # Pré-construire l'index horaire en arrière-plan pour que le premier
+    # appel de trajet soit instantané (sans bloquer le démarrage du serveur).
+    loop = asyncio.get_event_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop.run_in_executor(executor, warmup_schedule_index, graph_data)
     yield
 
 
