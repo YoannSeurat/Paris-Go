@@ -3,13 +3,13 @@ import {
   Search, Navigation2, Clock, Leaf, AlertCircle,
   WifiOff, RefreshCw, ArrowLeftRight,
   Loader2, ChevronDown, ChevronUp, Network, Map as MapIcon,
-  ArrowRight, X, Info, Train,
+  ArrowRight, X, Info, Train, Sun, Moon,
 } from "lucide-react";
 import L from "leaflet";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
-const API_BASE = "http://localhost:8000";
+const API_BASE = "http://192.168.1.95:8000";
 const TILE_SIZE = 256;
 
 // ─── Line colors (RATP / SNCF official) ──────────────────────────────────────
@@ -200,6 +200,18 @@ function parseRealtimeDeparture(dep: any): RealtimeDeparture {
   };
 }
 
+function formatIsoToTime(isoStr?: string): string | undefined {
+  if (!isoStr) return undefined;
+  try {
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return undefined;
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
   if (!path || path.length === 0) return [];
 
@@ -245,6 +257,8 @@ function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
         geometry: [fromCoords, toCoords],
         lat: node.lat,
         lon: node.lon,
+        departure_time: formatIsoToTime(prevNode.departure_time),
+        arrival_time: formatIsoToTime(node.arrival_time),
       });
     } else {
       if (currentStep && currentStep.type === "transit" && currentStep.line === prevNode.line_name) {
@@ -262,6 +276,7 @@ function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
         if (!currentStep.destination && node.destination) {
           currentStep.destination = node.destination;
         }
+        currentStep.arrival_time = formatIsoToTime(node.arrival_time);
       } else {
         if (currentStep) {
           steps.push(currentStep);
@@ -278,6 +293,11 @@ function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
           destination: node.destination || undefined,
           lat: node.lat,
           lon: node.lon,
+          departure_time: formatIsoToTime(prevNode.departure_time),
+          arrival_time: formatIsoToTime(node.arrival_time),
+          realtime_departures: prevNode.realtime_departures
+            ? prevNode.realtime_departures.map(parseRealtimeDeparture)
+            : undefined,
         };
       }
     }
@@ -390,18 +410,17 @@ const api = {
       const durationMinutes = Math.round(durationSeconds / 60);
       const steps = parseRouteSteps(res.path || [], stations);
       const baseTime = parseBaseTime(dep);
-      const { departureStr, arrivalStr } = getFormattedTimes(baseTime, durationMinutes);
 
-      let transitIdx = 0;
-      steps.forEach(step => {
-        if (step.type === "transit") {
-          const backendDep = res.realtime_departures?.[transitIdx];
-          if (backendDep) {
-            step.realtime_departures = [parseRealtimeDeparture(backendDep)];
-          }
-          transitIdx++;
-        }
-      });
+      const firstStep = res.path?.[0];
+      const lastStep = res.path?.[res.path.length - 1];
+      const departureStr = firstStep?.departure_time
+        ? (formatIsoToTime(firstStep.departure_time) ?? getFormattedTimes(baseTime, durationMinutes).departureStr)
+        : getFormattedTimes(baseTime, durationMinutes).departureStr;
+      const arrivalStr = lastStep?.arrival_time
+        ? (formatIsoToTime(lastStep.arrival_time) ?? getFormattedTimes(baseTime, durationMinutes).arrivalStr)
+        : getFormattedTimes(baseTime, durationMinutes).arrivalStr;
+
+      const hasRealtime = steps.some(s => s.realtime_departures && s.realtime_departures.length > 0);
 
       return {
         option_index: idx,
@@ -412,7 +431,7 @@ const api = {
         departure_time: departureStr,
         arrival_time: arrivalStr,
         steps: steps,
-        message: res.realtime_departures && res.realtime_departures.length > 0
+        message: hasRealtime
           ? `Départs temps réel récupérés pour les quais.`
           : undefined
       } as RouteDetail;
@@ -540,14 +559,15 @@ L.Icon.Default.mergeOptions({
 });
 
 /** Create an SVG circle marker icon for a metro station */
-function createStationIcon(color: string, isHighlighted = false): L.DivIcon {
+function createStationIcon(color: string, isHighlighted = false, isDarkMode = false): L.DivIcon {
   const size = isHighlighted ? 14 : 9;
   const stroke = isHighlighted ? 3 : 2;
   const inner = isHighlighted ? 4 : 0;
   const svgSize = size + stroke * 2;
+  const fillColor = isDarkMode ? "#12151e" : "white";
   const svg = `
     <svg xmlns="http://www.w3.org/2000/svg" width="${svgSize}" height="${svgSize}" viewBox="0 0 ${svgSize} ${svgSize}">
-      <circle cx="${svgSize / 2}" cy="${svgSize / 2}" r="${size / 2}" fill="white" stroke="${color}" stroke-width="${stroke}"/>
+      <circle cx="${svgSize / 2}" cy="${svgSize / 2}" r="${size / 2}" fill="${fillColor}" stroke="${color}" stroke-width="${stroke}"/>
       ${inner > 0 ? `<circle cx="${svgSize / 2}" cy="${svgSize / 2}" r="${inner}" fill="${color}"/>` : ""}
     </svg>
   `;
@@ -560,11 +580,13 @@ function createStationIcon(color: string, isHighlighted = false): L.DivIcon {
 }
 
 /** Create a colored pin marker icon for origin/destination */
-function createPinIcon(fillColor: string): L.DivIcon {
+function createPinIcon(fillColor: string, isDarkMode = false): L.DivIcon {
+  const strokeColor = isDarkMode ? "#12151e" : "white";
+  const innerColor = isDarkMode ? "#12151e" : "white";
   const svg = `
     <svg xmlns="http://www.w3.org/2000/svg" width="28" height="36" viewBox="0 0 28 36">
-      <path d="M14 0C6.268 0 0 6.268 0 14c0 10.5 14 22 14 22S28 24.5 28 14C28 6.268 21.732 0 14 0z" fill="${fillColor}" stroke="white" stroke-width="2"/>
-      <circle cx="14" cy="14" r="6" fill="white"/>
+      <path d="M14 0C6.268 0 0 6.268 0 14c0 10.5 14 22 14 22S28 24.5 28 14C28 6.268 21.732 0 14 0z" fill="${fillColor}" stroke="${strokeColor}" stroke-width="2"/>
+      <circle cx="14" cy="14" r="6" fill="${innerColor}"/>
     </svg>
   `;
   return L.divIcon({
@@ -709,7 +731,7 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
     validStations.forEach(s => {
       const color = s.lines?.[0] ? getLineBg(s.lines[0]) : "#64748b";
       L.marker([s.lat, s.lon], {
-        icon: createStationIcon(color),
+        icon: createStationIcon(color, false, isDarkMode),
         title: s.name,
       })
         .bindTooltip(s.name, {
@@ -726,7 +748,7 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
       const bounds = L.latLngBounds(validStations.map(s => [s.lat, s.lon] as L.LatLngTuple));
       map.fitBounds(bounds, { padding: [30, 30], maxZoom: 14, animate: false });
     }
-  }, [mapReady, route, stations, edges, stationById]);
+  }, [mapReady, route, stations, edges, stationById, isDarkMode]);
 
   // ── Draw active route ─────────────────────────────────────────────────────────
   useEffect(() => {
@@ -754,7 +776,7 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
         const coords = step.geometry?.[idx];
         if (!coords) return;
         const c = step.line ? getLineBg(step.line) : "#94a3b8";
-        L.marker([coords[0], coords[1]], { icon: createStationIcon(c), title: stopName, zIndexOffset: 200 })
+        L.marker([coords[0], coords[1]], { icon: createStationIcon(c, false, isDarkMode), title: stopName, zIndexOffset: 200 })
           .bindTooltip(stopName, { permanent: false, direction: "top", offset: [0, -6], className: "custom-tooltip" })
           .addTo(routeLayer);
       });
@@ -767,7 +789,7 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
     const dg = lastStep?.geometry;
 
     if (og?.length) {
-      L.marker([og[0][0], og[0][1]], { icon: createPinIcon("#22c55e"), title: firstStep.from_station, zIndexOffset: 1000 })
+      L.marker([og[0][0], og[0][1]], { icon: createPinIcon("#22c55e", isDarkMode), title: firstStep.from_station, zIndexOffset: 1000 })
         .bindTooltip(firstStep.from_station, { permanent: false, direction: "top", className: "custom-tooltip" })
         .addTo(routeLayer);
     }
@@ -775,7 +797,7 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
     // Destination marker (red)
     if (dg?.length) {
       const last = dg[dg.length - 1];
-      L.marker([last[0], last[1]], { icon: createPinIcon("#ef4444"), title: lastStep.to_station, zIndexOffset: 1000 })
+      L.marker([last[0], last[1]], { icon: createPinIcon("#ef4444", isDarkMode), title: lastStep.to_station, zIndexOffset: 1000 })
         .bindTooltip(lastStep.to_station, { permanent: false, direction: "top", className: "custom-tooltip" })
         .addTo(routeLayer);
     }
@@ -784,7 +806,7 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
     if (allPts.length > 0) {
       map.fitBounds(L.latLngBounds(allPts), { padding: [60, 60], maxZoom: 16, animate: true });
     }
-  }, [mapReady, route, stations]);
+  }, [mapReady, route, stations, isDarkMode]);
 
   return (
     <div
@@ -1001,12 +1023,12 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
         )}
       </div>
       <div className="flex-1 pb-4 min-w-0">
-        {!hideFromStation && (
-          <div className="flex items-center gap-1.5 mb-0.5">
-            {step.departure_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.departure_time}</span>}
+        <div className="flex items-center gap-1.5 mb-0.5">
+          {step.departure_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.departure_time}</span>}
+          {!hideFromStation && (
             <span className="text-sm font-medium text-slate-900 dark:text-white truncate">{step.from_station}</span>
-          </div>
-        )}
+          )}
+        </div>
 
         {isTransit && step.line && (
           <div className="flex flex-col gap-1 my-1.5">
@@ -1289,6 +1311,14 @@ export default function App() {
             >
               <Network className="w-4 h-4" />
             </button>
+            <div className="w-px h-4 bg-slate-200 dark:bg-white/10 mx-1" />
+            <button
+              onClick={() => setIsDarkMode(!isDarkMode)}
+              className="p-1.5 rounded-md transition-colors text-slate-600 dark:text-slate-500 hover:text-slate-900 dark:text-white hover:bg-slate-200 dark:hover:bg-white/10"
+              title={isDarkMode ? "Passer au thème clair" : "Passer au thème sombre"}
+            >
+              {isDarkMode ? <Sun className="w-4 h-4 text-yellow-500" /> : <Moon className="w-4 h-4" />}
+            </button>
           </div>
         </div>
 
@@ -1473,16 +1503,7 @@ export default function App() {
         <div
           className="px-4 py-3 border-t text-[11px] text-slate-600 flex items-center justify-between shrink-0 border-slate-200 dark:border-white/8"
         >
-          <div className="flex items-center gap-2">
-            <span>Paris Go</span>
-            <button
-              onClick={() => setIsDarkMode(!isDarkMode)}
-              className="p-1 rounded-md hover:bg-slate-200 dark:hover:bg-white/10 transition-colors"
-              title={isDarkMode ? "Passer au thème clair" : "Passer au thème sombre"}
-            >
-              {isDarkMode ? "☀️" : "🌙"}
-            </button>
-          </div>
+          <span>Paris Go</span>
           <span className="flex items-center gap-1.5">
             <span className={`w-1.5 h-1.5 rounded-full ${backendOk === null ? "bg-yellow-500 animate-pulse" : backendOk ? "bg-green-500" : "bg-red-500"}`} />
             {backendOk === null ? "Connexion…" : backendOk ? "Backend connecté" : "Mode démo"}

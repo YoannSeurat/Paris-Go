@@ -20,6 +20,13 @@ class EdgeOut(BaseModel):
     destination: str | None = None
 
 
+class RealtimeDepartureOut(BaseModel):
+    line: str
+    destination: str
+    expected: str
+    aimed: str
+
+
 class RouteStepOut(BaseModel):
     station_name: str
     line_name: str
@@ -34,13 +41,7 @@ class RouteStepOut(BaseModel):
     direction_id: int | None = None
     departure_time: str | None = None
     arrival_time: str | None = None
-
-
-class RealtimeDepartureOut(BaseModel):
-    line: str
-    destination: str
-    expected: str
-    aimed: str
+    realtime_departures: list[RealtimeDepartureOut] | None = None
 
 
 class RouteResponse(BaseModel):

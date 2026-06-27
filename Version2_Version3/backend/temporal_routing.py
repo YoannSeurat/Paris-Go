@@ -32,6 +32,8 @@ class JourneyLeg(NamedTuple):
     line_id: str
     stop_id_from: str
     stop_id_to: str
+    edge_type: str = "travel"
+    realtime_departures: list = None
 
 
 def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -638,6 +640,7 @@ def _build_temporal_transition(
             line_id=str(graph.nodes[current_node].get("route_id", "")),
             stop_id_from=str(graph.nodes[current_node].get("stop_id", "")),
             stop_id_to=str(graph.nodes[neighbor].get("stop_id", "")),
+            edge_type="transfer",
         )
         return arrival_time, leg
 
@@ -663,6 +666,7 @@ def _build_temporal_transition(
             line_id=route_id,
             stop_id_from=str(from_data.get("stop_id", "")),
             stop_id_to=str(to_data.get("stop_id", "")),
+            edge_type="walk",
         )
         return arrival_time, leg
 
@@ -675,6 +679,7 @@ def _build_temporal_transition(
         line_id=route_id,
         stop_id_from=str(from_data.get("stop_id", "")),
         stop_id_to=str(to_data.get("stop_id", "")),
+        edge_type="travel",
     )
     return arrival_time, leg
 

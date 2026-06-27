@@ -11,7 +11,14 @@ from graph_builder import (
 )
 from realtime_api import _to_stif_line_ref, fetch_realtime_departures, parse_expected_seconds
 from schemas import RealtimeDepartureOut, RouteOptionOut, RouteOptionsResponse, RouteResponse, RouteStepOut
-from temporal_routing import METRO_CO2E_G_PER_PASSENGER_KM, compute_route_distance_km, estimate_transfer_time, temporal_shortest_path_by_name
+from temporal_routing import (
+    METRO_CO2E_G_PER_PASSENGER_KM,
+    JourneyLeg,
+    _find_next_scheduled_leg_impl,
+    compute_route_distance_km,
+    estimate_transfer_time,
+    temporal_shortest_path_by_name,
+)
 
 
 def extract_path_segments(metro_graph, path: list) -> list[dict]:
@@ -73,6 +80,109 @@ def compute_realtime_route(metro_graph, segments: list[dict]) -> tuple[int, list
     return int(total), departures_payload
 
 
+def apply_realtime_adjustments(
+    graph_data: dict,
+    legs: list[JourneyLeg],
+    start_time: datetime,
+) -> tuple[list[JourneyLeg], list[dict]]:
+    """
+    Ajuste les horaires de chaque jambe du trajet calculé par le moteur temporel
+    en interrogeant l'API temps réel PRIM IDFM pour les prochains passages réels.
+    """
+    adjusted_legs = []
+    current_time = start_time
+    departures_payload = []
+
+    for leg in legs:
+        if leg.edge_type in ("transfer", "walk") or leg.line_id == "" or leg.stop_id_from == leg.stop_id_to:
+            # Correspondance ou marche : durée fixe
+            dep_time = current_time
+            arr_time = current_time + timedelta(seconds=leg.travel_time_seconds)
+            adjusted_legs.append(
+                JourneyLeg(
+                    departure_time=dep_time,
+                    arrival_time=arr_time,
+                    wait_time_seconds=0,
+                    travel_time_seconds=leg.travel_time_seconds,
+                    line_id=leg.line_id,
+                    stop_id_from=leg.stop_id_from,
+                    stop_id_to=leg.stop_id_to,
+                    edge_type=leg.edge_type,
+                )
+            )
+            current_time = arr_time
+        else:
+            # Trajet en métro : requêter l'API temps réel
+            line_ref = _to_stif_line_ref(leg.line_id)
+            departures = fetch_realtime_departures(leg.stop_id_from, line_id=line_ref, debug=False)
+            
+            rt_departure_time = None
+            next_departure_payload = None
+            
+            if departures:
+                for dep in departures:
+                    try:
+                        exp_str = dep.get("expected") or dep.get("aimed", "")
+                        if exp_str:
+                            exp_dt = datetime.fromisoformat(exp_str.replace("Z", "+00:00"))
+                            # On cherche le premier passage après notre heure d'arrivée sur le quai
+                            if exp_dt >= current_time:
+                                rt_departure_time = exp_dt
+                                next_departure_payload = dep
+                                break
+                    except Exception:
+                        continue
+            
+            if rt_departure_time is not None:
+                dep_time = rt_departure_time
+                wait_secs = int((dep_time - current_time).total_seconds())
+                arr_time = dep_time + timedelta(seconds=leg.travel_time_seconds)
+            else:
+                # Fallback aux horaires planifiés GTFS après current_time
+                scheduled = _find_next_scheduled_leg_impl(
+                    graph_data,
+                    leg.stop_id_from,
+                    leg.stop_id_to,
+                    leg.line_id,
+                    current_time,
+                )
+                if scheduled:
+                    dep_time = scheduled["departure_time"]
+                    wait_secs = scheduled["wait_time_seconds"]
+                    arr_time = scheduled["arrival_time"]
+                else:
+                    dep_time = current_time
+                    wait_secs = 0
+                    arr_time = current_time + timedelta(seconds=leg.travel_time_seconds)
+            
+            if next_departure_payload:
+                departures_payload.append(next_departure_payload)
+            else:
+                # Créer un passage simulé pour le frontend
+                departures_payload.append({
+                    "line": leg.line_id,
+                    "destination": "Direction métro",
+                    "expected": dep_time.isoformat(),
+                    "aimed": dep_time.isoformat(),
+                })
+                
+            adjusted_legs.append(
+                JourneyLeg(
+                    departure_time=dep_time,
+                    arrival_time=arr_time,
+                    wait_time_seconds=wait_secs,
+                    travel_time_seconds=leg.travel_time_seconds,
+                    line_id=leg.line_id,
+                    stop_id_from=leg.stop_id_from,
+                    stop_id_to=leg.stop_id_to,
+                    edge_type=leg.edge_type,
+                )
+            )
+            current_time = arr_time
+            
+    return adjusted_legs, departures_payload
+
+
 def serialize_route(graph, path: list[str], legs: list = None) -> list[RouteStepOut]:
     """Convertit un chemin en liste d'étapes formatées."""
     steps = format_path(graph, path)
@@ -80,6 +190,8 @@ def serialize_route(graph, path: list[str], legs: list = None) -> list[RouteStep
         for i in range(len(steps)):
             if i < len(legs):
                 steps[i]["departure_time"] = legs[i].departure_time.isoformat()
+                if legs[i].realtime_departures:
+                    steps[i]["realtime_departures"] = legs[i].realtime_departures
             if i > 0:
                 steps[i]["arrival_time"] = legs[i - 1].arrival_time.isoformat()
     return [RouteStepOut(**step) for step in steps]
@@ -174,9 +286,14 @@ def build_route_response(
         temporal_result = temporal_shortest_path_by_name(graph, graph_data, source, target, departure_time)
         if temporal_result is not None:
             duration_realtime, path, _legs = temporal_result
+            
+            # Ajuster les jambes en temps réel via l'API PRIM IDFM
+            _legs, departures_payload = apply_realtime_adjustments(graph_data, _legs, departure_time)
+            if _legs:
+                duration_realtime = int((_legs[-1].arrival_time - departure_time).total_seconds())
+                
             duration_static = sum(graph[u][v].get("weight", 0) for u, v in zip(path[:-1], path[1:]))
             distance_km, co2e_g = compute_route_impact(graph, path)
-            departures_payload = []
 
     if path is None:
         # Fallback ou routing statique de base
