@@ -683,6 +683,115 @@ def _build_temporal_transition(
     )
     return arrival_time, leg
 
+def evaluate_temporal_path(
+    graph: nx.Graph,
+    graph_data: dict,
+    path: list[str],
+    departure_time: datetime,
+) -> tuple[int, list[JourneyLeg]]:
+    """
+    Évalue un chemin déjà connu en tenant compte des horaires GTFS.
+
+    Contrairement à temporal_shortest_path_by_name(),
+    cette fonction NE RECHERCHE PAS un itinéraire.
+    Elle suit simplement le chemin fourni.
+    """
+
+    legs: list[JourneyLeg] = []
+    current_time = departure_time
+
+    for current_node, next_node in zip(path[:-1], path[1:]):
+
+        edge_data = graph[current_node][next_node]
+        edge_type = edge_data.get("edge_type", "travel")
+
+        if edge_type == "transfer":
+
+            transfer_seconds = estimate_transfer_time(
+                graph,
+                current_node,
+                next_node,
+            )
+
+            arrival_time = current_time + timedelta(seconds=transfer_seconds)
+
+            legs.append(
+                JourneyLeg(
+                    departure_time=current_time,
+                    arrival_time=arrival_time,
+                    wait_time_seconds=0,
+                    travel_time_seconds=transfer_seconds,
+                    line_id=str(graph.nodes[current_node].get("route_id", "")),
+                    stop_id_from=str(graph.nodes[current_node].get("stop_id", "")),
+                    stop_id_to=str(graph.nodes[next_node].get("stop_id", "")),
+                    edge_type="transfer",
+                )
+            )
+
+            current_time = arrival_time
+
+        else:
+
+            from_data = graph.nodes[current_node]
+            to_data = graph.nodes[next_node]
+
+            route_id = str(
+                edge_data.get("route_id")
+                or from_data.get("route_id")
+                or ""
+            )
+
+            scheduled = _find_next_scheduled_leg_impl(
+                graph_data,
+                str(from_data.get("stop_id", "")),
+                str(to_data.get("stop_id", "")),
+                route_id,
+                current_time,
+            )
+
+            if scheduled is None:
+
+                travel_seconds = int(edge_data.get("weight", 0))
+
+                arrival_time = current_time + timedelta(
+                    seconds=travel_seconds
+                )
+
+                legs.append(
+                    JourneyLeg(
+                        departure_time=current_time,
+                        arrival_time=arrival_time,
+                        wait_time_seconds=0,
+                        travel_time_seconds=travel_seconds,
+                        line_id=route_id,
+                        stop_id_from=str(from_data.get("stop_id", "")),
+                        stop_id_to=str(to_data.get("stop_id", "")),
+                        edge_type="walk",
+                    )
+                )
+
+                current_time = arrival_time
+
+            else:
+
+                legs.append(
+                    JourneyLeg(
+                        departure_time=scheduled["departure_time"],
+                        arrival_time=scheduled["arrival_time"],
+                        wait_time_seconds=scheduled["wait_time_seconds"],
+                        travel_time_seconds=scheduled["travel_time_seconds"],
+                        line_id=route_id,
+                        stop_id_from=str(from_data.get("stop_id", "")),
+                        stop_id_to=str(to_data.get("stop_id", "")),
+                        edge_type="travel",
+                    )
+                )
+
+                current_time = scheduled["arrival_time"]
+
+    duration = int((current_time - departure_time).total_seconds())
+
+    return duration, legs
 
 def temporal_shortest_path_by_name(
     graph: nx.Graph,

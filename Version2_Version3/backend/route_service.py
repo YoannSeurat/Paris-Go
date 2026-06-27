@@ -18,6 +18,7 @@ from temporal_routing import (
     compute_route_distance_km,
     estimate_transfer_time,
     temporal_shortest_path_by_name,
+    evaluate_temporal_path,
 )
 
 
@@ -139,21 +140,9 @@ def apply_realtime_adjustments(
                 arr_time = dep_time + timedelta(seconds=leg.travel_time_seconds)
             else:
                 # Fallback aux horaires planifiés GTFS après current_time
-                scheduled = _find_next_scheduled_leg_impl(
-                    graph_data,
-                    leg.stop_id_from,
-                    leg.stop_id_to,
-                    leg.line_id,
-                    current_time,
-                )
-                if scheduled:
-                    dep_time = scheduled["departure_time"]
-                    wait_secs = scheduled["wait_time_seconds"]
-                    arr_time = scheduled["arrival_time"]
-                else:
-                    dep_time = current_time
-                    wait_secs = 0
-                    arr_time = current_time + timedelta(seconds=leg.travel_time_seconds)
+                dep_time = leg.departure_time
+                wait_secs = leg.wait_time_seconds
+                arr_time = leg.arrival_time
             
             if next_departure_payload:
                 departures_payload.append(next_departure_payload)
@@ -281,19 +270,39 @@ def build_route_response(
     departures_payload = []
     _legs = None
 
-    # Si graph_data est disponible, utiliser le routage temporel réel pour recalculer le meilleur chemin
+    # Si graph_data est disponible, on évalue le chemin sélectionné
     if graph_data and departure_time is not None:
-        temporal_result = temporal_shortest_path_by_name(graph, graph_data, source, target, departure_time)
-        if temporal_result is not None:
-            duration_realtime, path, _legs = temporal_result
-            
-            # Ajuster les jambes en temps réel via l'API PRIM IDFM
-            _legs, departures_payload = apply_realtime_adjustments(graph_data, _legs, departure_time)
-            if _legs:
-                duration_realtime = int((_legs[-1].arrival_time - departure_time).total_seconds())
-                
-            duration_static = sum(graph[u][v].get("weight", 0) for u, v in zip(path[:-1], path[1:]))
-            distance_km, co2e_g = compute_route_impact(graph, path)
+
+        # récupérer LE chemin choisi par l'utilisateur
+        duration_static, path = _resolve_route_path(
+            graph,
+            source,
+            target,
+            option_index,
+            max_options,
+        )
+
+        distance_km, co2e_g = compute_route_impact(graph, path)
+
+        # calcul des horaires sur CE chemin
+        duration_realtime, _legs = evaluate_temporal_path(
+            graph,
+            graph_data,
+            path,
+            departure_time,
+        )
+
+        # remplacement des horaires GTFS par le temps réel PRIM
+        _legs, departures_payload = apply_realtime_adjustments(
+            graph_data,
+            _legs,
+            departure_time,
+        )
+
+        if _legs:
+            duration_realtime = int(
+                (_legs[-1].arrival_time - departure_time).total_seconds()
+            )
 
     if path is None:
         # Fallback ou routing statique de base
