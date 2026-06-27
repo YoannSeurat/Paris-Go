@@ -55,9 +55,12 @@ def estimate_transfer_time(
     to_node_id: str,
 ) -> int:
     """
-    Estime le temps de correspondance en secondes entre deux nœuds (station×ligne).
-    Calcule la distance à pied et l'ajoute au temps d'attente jusqu'au prochain train.
+    Retourne le temps de correspondance en secondes entre deux nœuds (station×ligne).
+    Utilise le poids de l'arête (qui contient le vrai min_transfer_time ou le fallback estimé).
     """
+    if graph.has_edge(from_node_id, to_node_id):
+        return int(graph[from_node_id][to_node_id].get("weight", 120))
+
     from_data = graph.nodes[from_node_id]
     to_data = graph.nodes[to_node_id]
 

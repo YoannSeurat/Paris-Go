@@ -145,3 +145,54 @@ def test_compute_route_distance_km_matches_edge_geometry():
     graph = _build_minimal_graph()
     distance_km = compute_route_distance_km(graph, ["stop_a::route_1", "stop_b::route_1"])
     assert distance_km > 0
+
+
+def test_real_transfer_time_applied():
+    from graph_builder import build_networkx_graph
+    from temporal_routing import estimate_transfer_time
+    from unittest.mock import patch
+
+    stops = pd.DataFrame(
+        [
+            {"stop_id": "stop_a", "stop_name": "A", "stop_lat": 48.0, "stop_lon": 2.0, "parent_station": "PHYS_STATION"},
+            {"stop_id": "stop_c", "stop_name": "C", "stop_lat": 48.0, "stop_lon": 2.0, "parent_station": "PHYS_STATION"},
+        ]
+    )
+    routes = pd.DataFrame([
+        {"route_id": "route_1", "route_short_name": "1", "route_type": 1},
+        {"route_id": "route_2", "route_short_name": "2", "route_type": 1},
+    ])
+    trips = pd.DataFrame([
+        {"trip_id": "trip_1", "route_id": "route_1", "service_id": "weekday", "direction_id": 0, "trip_headsign": "A"},
+        {"trip_id": "trip_2", "route_id": "route_2", "service_id": "weekday", "direction_id": 0, "trip_headsign": "C"},
+    ])
+    stop_times = pd.DataFrame([
+        {"trip_id": "trip_1", "arrival_time": "10:35:00", "departure_time": "10:35:00", "stop_id": "stop_a", "stop_sequence": 0},
+        {"trip_id": "trip_2", "arrival_time": "10:45:00", "departure_time": "10:45:00", "stop_id": "stop_c", "stop_sequence": 0},
+    ])
+    transfers = pd.DataFrame([
+        {"from_stop_id": "stop_a", "to_stop_id": "stop_c", "transfer_type": 2, "min_transfer_time": 180}
+    ])
+
+    graph_data = {
+        "stops": stops,
+        "routes": routes,
+        "trips": trips,
+        "stop_times": stop_times,
+        "transfers": transfers,
+    }
+
+    with patch("graph_builder.load_graph_from_cache", return_value=None), \
+         patch("graph_builder.save_graph_to_cache"):
+        graph = build_networkx_graph(graph_data)
+
+    node_a = "stop_a::route_1"
+    node_c = "stop_c::route_2"
+
+    assert graph.has_edge(node_a, node_c)
+    edge_data = graph[node_a][node_c]
+    assert edge_data["weight"] == 180
+    assert edge_data["is_real_transfer"] is True
+
+    # Test estimate_transfer_time
+    assert estimate_transfer_time(graph, node_a, node_c) == 180

@@ -73,9 +73,16 @@ def compute_realtime_route(metro_graph, segments: list[dict]) -> tuple[int, list
     return int(total), departures_payload
 
 
-def serialize_route(graph, path: list[str]) -> list[RouteStepOut]:
+def serialize_route(graph, path: list[str], legs: list = None) -> list[RouteStepOut]:
     """Convertit un chemin en liste d'étapes formatées."""
-    return [RouteStepOut(**step) for step in format_path(graph, path)]
+    steps = format_path(graph, path)
+    if legs and len(legs) == len(steps) - 1:
+        for i in range(len(steps)):
+            if i < len(legs):
+                steps[i]["departure_time"] = legs[i].departure_time.isoformat()
+            if i > 0:
+                steps[i]["arrival_time"] = legs[i - 1].arrival_time.isoformat()
+    return [RouteStepOut(**step) for step in steps]
 
 
 def compute_route_impact(graph, path: list[str]) -> tuple[float, float]:
@@ -160,6 +167,7 @@ def build_route_response(
     distance_km = 0.0
     co2e_g = 0.0
     departures_payload = []
+    _legs = None
 
     # Si graph_data est disponible, utiliser le routage temporel réel pour recalculer le meilleur chemin
     if graph_data and departure_time is not None:
@@ -186,7 +194,7 @@ def build_route_response(
         duration_realtime=duration_realtime,
         distance_km=distance_km,
         co2e_g=co2e_g,
-        path=serialize_route(graph, path),
+        path=serialize_route(graph, path, _legs),
         realtime_departures=[RealtimeDepartureOut(**departure) for departure in departures_payload],
     )
 

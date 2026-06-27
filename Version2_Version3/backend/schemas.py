@@ -32,6 +32,8 @@ class RouteStepOut(BaseModel):
     weight: int | None = None
     destination: str | None = None
     direction_id: int | None = None
+    departure_time: str | None = None
+    arrival_time: str | None = None
 
 
 class RealtimeDepartureOut(BaseModel):

@@ -75,7 +75,7 @@ def load_graph_from_cache(gtfs_last_modified: str | None) -> nx.Graph | None:
         meta = json.load(f)
 
     if gtfs_last_modified and meta.get('gtfs_last_modified') != gtfs_last_modified:
-        print(f"[GRAPH CACHE] Périmé — GTFS mis à jour ({meta.get('gtfs_last_modified')} → {gtfs_last_modified}).")
+        print(f"[GRAPH CACHE] Perime - GTFS mis a jour ({meta.get('gtfs_last_modified')} -> {gtfs_last_modified}).")
         return None
 
     print("[GRAPH CACHE] Cache valide — chargement du pickle...")
@@ -337,12 +337,24 @@ def build_line_edges(
 # Construction des arêtes de correspondance (edge_type="transfer")
 # ---------------------------------------------------------------------------
 
-def build_transfer_edges(graph: nx.Graph, transfer_time: int = DEFAULT_TRANSFER_TIME):
+def build_transfer_edges(graph: nx.Graph, transfers_df: pd.DataFrame | None, transfer_time: int = DEFAULT_TRANSFER_TIME):
     """
     Arêtes de correspondance entre nœuds de la même station physique
     mais de lignes différentes.
-    edge_type="transfer", weight=transfer_time
+    Utilise transfers_df pour trouver les vrais minimum transfer times si disponibles.
     """
+    transfers_dict = {}
+    if transfers_df is not None and not transfers_df.empty:
+        for row in transfers_df.itertuples(index=False):
+            try:
+                from_id = str(row.from_stop_id)
+                to_id = str(row.to_stop_id)
+                val = row.min_transfer_time
+                if not pd.isna(val):
+                    transfers_dict[(from_id, to_id)] = int(val)
+            except Exception:
+                continue
+
     stations_by_physical: dict[str, list] = defaultdict(list)
     for node_id, data in graph.nodes(data=True):
         stations_by_physical[data["physical_station"]].append(node_id)
@@ -350,21 +362,48 @@ def build_transfer_edges(graph: nx.Graph, transfer_time: int = DEFAULT_TRANSFER_
     for node_list in stations_by_physical.values():
         if len(node_list) < 2:
             continue
-        _add_transfer_edges_for_station(graph, node_list, transfer_time)
+        _add_transfer_edges_for_station(graph, node_list, transfers_dict, transfer_time)
 
 
-def _add_transfer_edges_for_station(graph: nx.Graph, node_list: list[str], transfer_time: int):
+def _add_transfer_edges_for_station(graph: nx.Graph, node_list: list[str], transfers_dict: dict, transfer_time: int):
+    from temporal_routing import haversine_distance, PEDESTRIAN_SPEED_MS
+    
     for ni, nj in combinations(node_list, 2):
         # Pas de correspondance entre deux nœuds de la même ligne
         if graph.nodes[ni]["route_id"] == graph.nodes[nj]["route_id"]:
             continue
         if not graph.has_edge(ni, nj):
+            stop_i = graph.nodes[ni]["stop_id"]
+            stop_j = graph.nodes[nj]["stop_id"]
+            
+            t_time = transfers_dict.get((stop_i, stop_j))
+            if t_time is None:
+                t_time = transfers_dict.get((stop_j, stop_i))
+                
+            if t_time is not None:
+                weight = t_time
+                is_real = True
+            else:
+                lat_i = graph.nodes[ni].get("lat")
+                lon_i = graph.nodes[ni].get("lon")
+                lat_j = graph.nodes[nj].get("lat")
+                lon_j = graph.nodes[nj].get("lon")
+                
+                if None not in (lat_i, lon_i, lat_j, lon_j):
+                    dist = haversine_distance(float(lat_i), float(lon_i), float(lat_j), float(lon_j))
+                    walking_time = int(dist / PEDESTRIAN_SPEED_MS) if dist > 0 else 0
+                    weight = walking_time + 30
+                else:
+                    weight = transfer_time
+                is_real = False
+                
             graph.add_edge(
                 ni,
                 nj,
-                weight=transfer_time,
-                base_weight=transfer_time,
+                weight=weight,
+                base_weight=weight,
                 edge_type="transfer",
+                is_real_transfer=is_real,
             )
 
 
@@ -410,7 +449,7 @@ def build_networkx_graph(
 
     unmapped = stop_times_df["route_id"].isna().sum()
     if unmapped:
-        print(f"[GRAPH] ⚠ {unmapped} passages sans route_id (trips inconnus) — ignorés")
+        print(f"[GRAPH] [WARN] {unmapped} passages sans route_id (trips inconnus) - ignores")
     stop_times_df = stop_times_df.dropna(subset=["route_id"])
 
     stop_to_routes: dict[str, set] = defaultdict(set)
@@ -418,7 +457,7 @@ def build_networkx_graph(
         stop_to_routes[str(row.stop_id)].add(str(row.route_id))
 
     total_nodes_expected = sum(len(r) for r in stop_to_routes.values())
-    print(f"[GRAPH] {len(stop_to_routes)} stops → {total_nodes_expected} nœuds attendus (stop×ligne)")
+    print(f"[GRAPH] {len(stop_to_routes)} stops -> {total_nodes_expected} noeuds attendus (stop x ligne)")
 
     graph = nx.Graph()
 
@@ -431,7 +470,8 @@ def build_networkx_graph(
     print(f"[GRAPH] Arêtes après lignes : {graph.number_of_edges()}")
 
     # Arêtes de correspondance
-    build_transfer_edges(graph, transfer_time)
+    transfers_df = graph_data.get("transfers")
+    build_transfer_edges(graph, transfers_df, transfer_time)
     print(f"[GRAPH] Arêtes totales (travel + transfer) : {graph.number_of_edges()}")
 
     # Stocker les noms de lignes au niveau du graphe (lecture rapide)
@@ -455,7 +495,7 @@ def get_or_build_graph(
     """
     cached = load_graph_from_cache(gtfs_last_modified)
     if cached is not None:
-        print("[GRAPH] Cache graphe valide — chargement du GTFS complet ignoré ✓")
+        print("[GRAPH] Cache graphe valide — chargement du GTFS complet ignoré [OK]")
         return cached
 
     print("[GRAPH] Cache graphe absent/périmé — chargement des données GTFS nécessaire...")
@@ -748,7 +788,7 @@ def display_itinerary(graph: nx.Graph, path: list[str], duration: int):
         if etype is None:
             continue
 
-        print(f"→ {step['station_name']}")
+        print(f"-> {step['station_name']}")
 
     print(f"\nArrivée : {steps[-1]['station_name']}")
     print(f"Durée totale : {duration // 60} min {duration % 60} s")

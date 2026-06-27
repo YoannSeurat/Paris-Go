@@ -112,21 +112,118 @@ def download_gtfs() -> dict | None:
         return None
 
 
+def clean_gtfs_data(dataframes: dict) -> dict:
+    print(" Nettoyage des données GTFS pour ne conserver que le métro...")
+    cleaned = {}
+    
+    # 1. Routes de métro (route_type = 1)
+    if "routes" in dataframes:
+        routes = dataframes["routes"]
+        metro_routes = routes[routes["route_type"] == 1]
+        cleaned["routes"] = metro_routes
+        metro_route_ids = set(metro_routes["route_id"])
+    else:
+        metro_route_ids = set()
+        
+    # 2. Trips correspondants
+    if "trips" in dataframes and metro_route_ids:
+        trips = dataframes["trips"]
+        metro_trips = trips[trips["route_id"].isin(metro_route_ids)]
+        cleaned["trips"] = metro_trips
+        metro_trip_ids = set(metro_trips["trip_id"])
+        metro_service_ids = set(metro_trips["service_id"])
+    else:
+        metro_trip_ids = set()
+        metro_service_ids = set()
+        
+    # 3. Stop times correspondants
+    if "stop_times" in dataframes and metro_trip_ids:
+        stop_times = dataframes["stop_times"]
+        metro_stop_times = stop_times[stop_times["trip_id"].isin(metro_trip_ids)]
+        cleaned["stop_times"] = metro_stop_times
+        metro_stop_ids = set(metro_stop_times["stop_id"])
+    else:
+        metro_stop_ids = set()
+        
+    # 4. Stops correspondants (quais/plateformes + stations parentes physiques)
+    if "stops" in dataframes:
+        stops = dataframes["stops"]
+        if metro_stop_ids:
+            direct_stops = stops[stops["stop_id"].isin(metro_stop_ids)]
+            parent_station_ids = set()
+            if "parent_station" in direct_stops.columns:
+                parent_station_ids = set(direct_stops["parent_station"].dropna().unique())
+            metro_stops = stops[stops["stop_id"].isin(metro_stop_ids) | stops["stop_id"].isin(parent_station_ids)]
+        else:
+            metro_stops = stops
+        cleaned["stops"] = metro_stops
+        metro_stops_all_ids = set(metro_stops["stop_id"])
+    else:
+        metro_stops_all_ids = set()
+        
+    # 5. Transfers optionnels
+    if "transfers" in dataframes and metro_stops_all_ids:
+        transfers = dataframes["transfers"]
+        cleaned["transfers"] = transfers[
+            transfers["from_stop_id"].isin(metro_stops_all_ids) &
+            transfers["to_stop_id"].isin(metro_stops_all_ids)
+        ]
+        
+    # 6. Calendar & calendar_dates optionnels
+    if "calendar" in dataframes and metro_service_ids:
+        calendar = dataframes["calendar"]
+        cleaned["calendar"] = calendar[calendar["service_id"].isin(metro_service_ids)]
+        
+    if "calendar_dates" in dataframes and metro_service_ids:
+        calendar_dates = dataframes["calendar_dates"]
+        cleaned["calendar_dates"] = calendar_dates[calendar_dates["service_id"].isin(metro_service_ids)]
+        
+    # Copier les autres dataframes non gérés sans modification
+    for key, df in dataframes.items():
+        if key not in cleaned:
+            cleaned[key] = df
+            
+    # Affichage des statistiques de filtrage
+    if "routes" in dataframes and "routes" in cleaned:
+        print(f"    Routes : {len(dataframes['routes'])} -> {len(cleaned['routes'])}")
+    if "trips" in dataframes and "trips" in cleaned:
+        print(f"    Trips : {len(dataframes['trips'])} -> {len(cleaned['trips'])}")
+    if "stop_times" in dataframes and "stop_times" in cleaned:
+        print(f"    Passages : {len(dataframes['stop_times'])} -> {len(cleaned['stop_times'])}")
+    if "stops" in dataframes and "stops" in cleaned:
+        print(f"    Arrêts : {len(dataframes['stops'])} -> {len(cleaned['stops'])}")
+        
+    return cleaned
+
+
 def fetch_static_gtfs() -> tuple[dict | None, str | None]:
     ensure_cache_dir()
     remote_last_modified = get_remote_last_modified()
 
     if cache_is_valid(remote_last_modified):
-        return load_from_cache(), remote_last_modified
+        dataframes = load_from_cache()
+        # Si le cache contient d'autres modes de transport, on le nettoie et le sauvegarde
+        if "routes" in dataframes and (dataframes["routes"]["route_type"] != 1).any():
+            print(" Cache détecté comme non filtré. Nettoyage initial du cache...")
+            dataframes = clean_gtfs_data(dataframes)
+            save_to_cache(dataframes)
+        return dataframes, remote_last_modified
 
     dataframes = download_gtfs()
     if dataframes is None:
         meta = load_cache_meta()
         if meta:
             print(CACHE_FALLBACK_MESSAGE)
-            return load_from_cache(), meta.get("gtfs_last_modified")
+            dataframes = load_from_cache()
+            if "routes" in dataframes and (dataframes["routes"]["route_type"] != 1).any():
+                print(" Cache détecté comme non filtré. Nettoyage initial du cache...")
+                dataframes = clean_gtfs_data(dataframes)
+                save_to_cache(dataframes)
+            return dataframes, meta.get("gtfs_last_modified")
         return None, None
 
+    # Nettoyage des données nouvellement téléchargées avant de les mettre en cache
+    dataframes = clean_gtfs_data(dataframes)
     save_to_cache(dataframes)
     save_cache_meta(remote_last_modified)
 
@@ -164,4 +261,5 @@ def process_graph_data(gtfs_data: dict) -> dict | None:
         "stop_times": metro_stop_times,
         "calendar": calendar,
         "calendar_dates": calendar_dates,
+        "transfers": gtfs_data.get("transfers"),
     }
