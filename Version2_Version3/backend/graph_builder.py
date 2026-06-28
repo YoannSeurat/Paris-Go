@@ -723,10 +723,27 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
             edge = graph[path[i - 1]][node_id]
             step["edge_type"]    = edge.get("edge_type")
             step["weight"]       = edge.get("weight", 0)
-            oriented_dest = edge.get(f"destination_{path[i - 1]}_{node_id}")
-            oriented_dir  = edge.get(f"direction_id_{path[i - 1]}_{node_id}")
-            step["destination"]  = oriented_dest if oriented_dest is not None else edge.get("destination")
-            step["direction_id"] = oriented_dir if oriented_dir is not None else edge.get("direction_id")
+            prev = path[i - 1]
+
+            # Lire le direction_id oriente prev->node_id en priorite.
+            # Si absent (ordre canonique inverse), essayer la cle directe.
+            oriented_dir = edge.get(f"direction_id_{prev}_{node_id}")
+            if oriented_dir is None:
+                oriented_dir = edge.get("direction_id")
+            step["direction_id"] = oriented_dir
+
+            # Lire la destination via destination_dir{direction_id} (independant
+            # de l ordre des noeuds) plutot que destination_{u}_{v} qui peut
+            # ne pas matcher si u > v alphabetiquement (sens inverse).
+            if oriented_dir is not None:
+                dest = edge.get(f"destination_dir{int(oriented_dir)}")
+            else:
+                dest = None
+            if dest is None:
+                dest = edge.get(f"destination_{prev}_{node_id}")
+            if dest is None:
+                dest = edge.get("destination")
+            step["destination"] = dest
         steps.append(step)
     return steps
 

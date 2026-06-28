@@ -309,13 +309,20 @@ class JourneySimulator:
         station_to   = str(self._graph.nodes[last_v].get("station_name", ""))
         line_name    = str(self._graph.nodes[first_u].get("line_name", ""))
 
-        # Direction depuis l'arête (stockée lors de la construction du graphe)
+        # Direction depuis l'arete orientee first_u -> first_v (stockee par graph_builder).
+        # Contient le headsign GTFS ex: "Villejuif - Louis Aragon" ou "Mairie d'Ivry".
         direction = self._get_direction(first_u, first_v, first_edge)
+
+        # direction_id oriente pour le filtre GTFS (0 ou 1).
+        oriented_dir = first_edge.get(f"direction_id_{first_u}_{first_v}")
+        if oriented_dir is None:
+            oriented_dir = first_edge.get("direction_id")
+        direction_id_filter = int(oriented_dir) if oriented_dir is not None else None
 
         # Temps de trajet statique total du segment
         static_seconds = sum(int(e.get("weight", 0)) for _, _, e in edges)
 
-        # Stations intermédiaires (pour affichage détaillé)
+        # Stations intermediaires (pour affichage detaille)
         intermediate = [
             str(self._graph.nodes[u].get("station_name", ""))
             for u, _, _ in edges[1:]
@@ -328,15 +335,26 @@ class JourneySimulator:
             self._gtfs_fallback,
         )
 
-        prim_departure_dt = self._find_next_prim_departure(rt_departures, current_time)
+        # Filtrer les departs PRIM par destination : ne garder que ceux dont le
+        # terminus correspond au headsign de l'arete (ex: "Villejuif - Louis Aragon").
+        # Sans ce filtre, les metros allant vers Mairie d'Ivry s'affichent aussi.
+        filtered_rt_departures = (
+            self._filter_departures_by_direction(rt_departures, direction)
+            if direction
+            else rt_departures
+        )
+
+        prim_departure_dt = self._find_next_prim_departure(filtered_rt_departures, current_time)
 
         if prim_departure_dt is not None:
             wait_seconds = max(0, int((prim_departure_dt - current_time).total_seconds()))
             departure_dt = prim_departure_dt
             arrival_dt   = departure_dt + timedelta(seconds=static_seconds)
             used_src     = SOURCE_PRIM
+            # N'exposer au frontend que les departs filtres dans la bonne direction
+            rt_departures = filtered_rt_departures
         else:
-            # --- Tentative 2 : index GTFS ---
+            # --- Tentative 2 : index GTFS avec filtre direction_id ---
             stop_next = str(self._graph.nodes[first_v].get("stop_id", ""))
             scheduled = _find_next_scheduled_leg_impl(
                 self._graph_data,
@@ -344,6 +362,7 @@ class JourneySimulator:
                 stop_next,
                 route_id,
                 current_time,
+                direction_id=direction_id_filter,
             )
 
             if scheduled is not None:
@@ -382,15 +401,96 @@ class JourneySimulator:
     # Helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _normalize(s: str) -> str:
+        """Normalise une chaine pour comparaison floue (minuscules, sans accents)."""
+        import unicodedata
+        s = unicodedata.normalize("NFD", s)
+        s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+        return s.lower().strip()
+
+    @classmethod
+    def _filter_departures_by_direction(
+        cls,
+        departures: list[dict],
+        direction: str,
+    ) -> list[dict]:
+        """
+        Filtre les departs PRIM pour ne garder que ceux allant dans la bonne direction.
+
+        Le champ "destination" des departs PRIM contient le terminus affiche
+        sur la rame (ex: "Villejuif - Louis Aragon").
+        Le champ "direction" de l'arete est le trip_headsign GTFS
+        (ex: "Villejuif - Louis Aragon" ou "Mairie d'Ivry").
+
+        Strategie de matching (du plus strict au plus souple) :
+          1. Egalite exacte normalisee (sans accents, minuscules).
+          2. L'un contient l'autre (gere les variations de libelle).
+          3. Si aucun match -> retourner la liste originale en fallback
+             (mieux que de ne rien afficher).
+        """
+        if not departures or not direction:
+            return departures
+
+        norm_dir = cls._normalize(direction)
+
+        # Passe 1 : egalite stricte ou inclusion
+        strict = [
+            d for d in departures
+            if cls._normalize(d.get("destination", "")) == norm_dir
+            or norm_dir in cls._normalize(d.get("destination", ""))
+            or cls._normalize(d.get("destination", "")) in norm_dir
+        ]
+        if strict:
+            return strict
+
+        # Passe 2 : matching par mots-cles (au moins un mot significatif en commun)
+        dir_words = set(w for w in norm_dir.split() if len(w) > 3)
+        fuzzy = [
+            d for d in departures
+            if dir_words & set(
+                w for w in cls._normalize(d.get("destination", "")).split()
+                if len(w) > 3
+            )
+        ]
+        if fuzzy:
+            return fuzzy
+
+        # Fallback : aucun match -> on retourne tout plutot que rien
+        return departures
+
     def _get_direction(self, u: str, v: str, edge: dict) -> str:
         """
-        Récupère la destination affichée pour une arête orientée u→v.
-        Utilise les clés orientées stockées lors de la construction du graphe
-        (format : destination_{node_u}_{node_v}).
+        Recupere la destination affichee pour une arete orientee u->v.
+
+        graph_builder stocke les destinations de deux facons :
+          - destination_{node_u}_{node_v} : cle orientee, mais node_u et node_v
+            sont dans l ordre canonique min/max, pas l ordre du chemin parcouru.
+            Si on parcourt v->u (sens inverse), la cle ne matche pas.
+          - destination_dir{direction_id} : independant de l ordre des noeuds,
+            fiable des qu on connait le direction_id oriente du chemin.
+
+        Strategie :
+          1. Lire direction_id_{u}_{v} (oriente depuis le chemin).
+          2. Si trouve -> lire destination_dir{direction_id} -> fiable.
+          3. Sinon essayer destination_{u}_{v} direct.
+          4. Sinon fallback sur destination (sens majoritaire, peut etre faux).
         """
-        oriented = edge.get(f"destination_{u}_{v}")
-        if oriented:
-            return str(oriented)
+        # Etape 1 : recuperer le direction_id oriente u->v
+        dir_id = edge.get(f"direction_id_{u}_{v}")
+
+        # Etape 2 : si on a le direction_id -> lire la destination correspondante
+        if dir_id is not None:
+            dest = edge.get(f"destination_dir{int(dir_id)}")
+            if dest:
+                return str(dest)
+
+        # Etape 3 : cle directe (fonctionne si u < v alphabetiquement)
+        dest = edge.get(f"destination_{u}_{v}")
+        if dest:
+            return str(dest)
+
+        # Etape 4 : fallback - peut retourner le mauvais sens sur les lignes a branches
         return str(edge.get("destination") or "")
 
     @staticmethod

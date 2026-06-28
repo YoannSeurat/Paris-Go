@@ -484,19 +484,25 @@ def _find_next_scheduled_leg_impl(
     to_stop_id: str,
     route_id: str,
     current_time: datetime,
+    direction_id: int | None = None,   # NOUVEAU
 ) -> dict | None:
     schedule_index = _build_segment_schedule_index(graph_data)
     candidates = schedule_index.get((str(from_stop_id), str(to_stop_id), str(route_id)), [])
     if not candidates:
         return None
 
-    search_dates = [current_time.date() + timedelta(days=offset) for offset in range(0, 4)]
+    # Filtrer par direction si connue — c'est ici qu'on élimine les trains
+    # qui vont vers Mairie d'Ivry quand on veut Villejuif
+    if direction_id is not None:
+        candidates = [c for c in candidates if c["direction_id"] == direction_id]
+    if not candidates:
+        return None
 
+    search_dates = [current_time.date() + timedelta(days=offset) for offset in range(0, 4)]
     for service_date in search_dates:
         candidate_choice = _select_leg_for_service_date(graph_data, candidates, service_date, current_time)
         if candidate_choice is not None:
             return candidate_choice
-
     return None
 
 
@@ -647,12 +653,22 @@ def _build_temporal_transition(
     from_data = graph.nodes[current_node]
     to_data = graph.nodes[neighbor]
     route_id = str(edge_data.get("route_id") or from_data.get("route_id") or "")
+
+    # Lire le direction_id orienté (current_node -> neighbor) stocké par graph_builder.
+    # Permet de n'accepter que les trains allant dans le bon sens sur les lignes
+    # a branches (ex: ligne 7 Villejuif vs Mairie d'Ivry).
+    oriented_dir = edge_data.get(f"direction_id_{current_node}_{neighbor}")
+    if oriented_dir is None:
+        oriented_dir = edge_data.get("direction_id")
+    direction_id_filter = int(oriented_dir) if oriented_dir is not None else None
+
     scheduled_leg = _find_next_scheduled_leg_impl(
         graph_data,
         str(from_data.get("stop_id", "")),
         str(to_data.get("stop_id", "")),
         route_id,
         current_time,
+        direction_id=direction_id_filter,
     )
 
     if scheduled_leg is None:
@@ -775,16 +791,26 @@ def evaluate_temporal_path(
         last_node = segment[-1][1]  # nœud d'arrivée finale du segment
         stop_id_to = str(graph.nodes[last_node].get("stop_id", ""))
 
-        # Temps de trajet total du segment = somme des poids des arêtes
+        # Temps de trajet total du segment = somme des poids des aretes
         static_travel_seconds = sum(int(e.get("weight", 0)) for _, _, e in segment)
 
-        # Chercher le premier train disponible sur le premier tronçon du segment
+        # Lire le direction_id oriente depuis la premiere arete du segment.
+        # graph_builder stocke "direction_id_{u}_{v}" pour chaque sens.
+        # Sans ce filtre, on accepte des trains allant vers le mauvais terminus
+        # sur les lignes a branches (ligne 7, 13, 3B, 7B...).
+        oriented_dir = first_edge.get(f"direction_id_{first_node}_{second_node}")
+        if oriented_dir is None:
+            oriented_dir = first_edge.get("direction_id")
+        direction_id_filter = int(oriented_dir) if oriented_dir is not None else None
+
+        # Chercher le premier train disponible dans le bon sens
         scheduled = _find_next_scheduled_leg_impl(
             graph_data,
             stop_id_from,
             str(graph.nodes[second_node].get("stop_id", "")),
             route_id,
             current_time,
+            direction_id=direction_id_filter,
         )
 
         if scheduled is None:
