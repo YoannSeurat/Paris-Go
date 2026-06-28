@@ -238,29 +238,45 @@ function formatIsoToTime(isoStr?: string): string | undefined {
   }
 }
 
-// Convertit les BackendLeg en RouteStep — utilisé pour /api/route et /api/route/refresh
-function legsToSteps(legs: BackendLeg[]): RouteStep[] {
-  return legs.map((leg): RouteStep => ({
-    type: leg.edge_type === "transfer" ? "transfer"
-        : leg.edge_type === "walk"     ? "walk"
-        : "transit",
-    line: leg.line_name || undefined,
-    from_station: leg.station_from,
-    to_station: leg.station_to,
-    duration_minutes: Math.round(leg.travel_seconds / 60),
-    departure_time: formatIsoToTime(leg.departure_time),
-    arrival_time: formatIsoToTime(leg.arrival_time),
-    wait_minutes: leg.wait_seconds > 0 ? Math.round(leg.wait_seconds / 60) : undefined,
-    n_stops: leg.intermediate_stations.length + 1,
-    stops: leg.intermediate_stations.length > 0
-      ? [leg.station_from, ...leg.intermediate_stations, leg.station_to]
-      : undefined,
-    destination: leg.direction || undefined,
-    realtime_departures: leg.realtime_departures.length > 0
-      ? leg.realtime_departures.map(parseRealtimeDeparture)
-      : undefined,
-    realtime_source: leg.realtime_source,
-  }));
+// Convertit les BackendLeg en RouteStep.
+// Prend stations en param pour reconstruire la geometrie (tracee sur la carte).
+function legsToSteps(legs: BackendLeg[], stations: Station[]): RouteStep[] {
+  const coordsByName: Record<string, [number, number]> = {};
+  stations.forEach(s => {
+    if (s.name && s.lat && s.lon) coordsByName[s.name] = [s.lat, s.lon];
+  });
+  const getCoords = (name: string): [number, number] => coordsByName[name] ?? [0, 0];
+
+  return legs.map((leg): RouteStep => {
+    const type: RouteStep["type"] =
+      leg.edge_type === "transfer" ? "transfer"
+      : leg.edge_type === "walk"   ? "walk"
+      : "transit";
+
+    const allNames = [leg.station_from, ...leg.intermediate_stations, leg.station_to];
+    const geometry: [number, number][] = allNames
+      .map(getCoords)
+      .filter(([lat, lon]) => lat !== 0 || lon !== 0);
+
+    return {
+      type,
+      line: leg.line_name || undefined,
+      from_station: leg.station_from,
+      to_station: leg.station_to,
+      duration_minutes: Math.round(leg.travel_seconds / 60),
+      departure_time: formatIsoToTime(leg.departure_time),
+      arrival_time: formatIsoToTime(leg.arrival_time),
+      wait_minutes: leg.wait_seconds > 0 ? Math.round(leg.wait_seconds / 60) : undefined,
+      n_stops: allNames.length,
+      stops: allNames.length > 2 ? allNames : undefined,
+      destination: leg.direction || undefined,
+      geometry: geometry.length >= 2 ? geometry : undefined,
+      realtime_departures: leg.realtime_departures.length > 0
+        ? leg.realtime_departures.map(parseRealtimeDeparture)
+        : undefined,
+      realtime_source: leg.realtime_source,
+    };
+  });
 }
 
 // Fallback : reconstruit les steps depuis le path brut (ancien format)
@@ -371,7 +387,7 @@ function parseRouteResponse(res: any, idx: number, dep: string | undefined, stat
   const baseTime = parseBaseTime(dep);
 
   const steps = (res.legs && res.legs.length > 0)
-    ? legsToSteps(res.legs as BackendLeg[])
+    ? legsToSteps(res.legs as BackendLeg[], stations)
     : parseRouteSteps(res.path || [], stations);
 
   const sim: SimulatedJourneySummary | undefined = res.simulation;
