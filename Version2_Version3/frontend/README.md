@@ -1,9 +1,7 @@
 
   # Paris Go Frontend
 
-The original project is available at https://www.figma.com/design/sCLPSfZitRzmr230jV9psi/Follow-File-Instructions.
-
-  ## Running the code
+  ### Running the code
 
   Go to `cd .\Version2_Version3\frontend\` to open the frontend project.
   
