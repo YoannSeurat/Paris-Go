@@ -15,17 +15,17 @@ const REFRESH_INTERVAL_MS = 30_000;
 // ─── Line colors (RATP / SNCF official) ──────────────────────────────────────
 
 const LINE_COLORS: Record<string, { bg: string; text: string }> = {
-  "1":  { bg: "#FFCE00", text: "#1a1a1a" },
-  "2":  { bg: "#0064B0", text: "#ffffff" },
-  "3":  { bg: "#9F9825", text: "#ffffff" },
+  "1": { bg: "#FFCE00", text: "#1a1a1a" },
+  "2": { bg: "#0064B0", text: "#ffffff" },
+  "3": { bg: "#9F9825", text: "#ffffff" },
   "3b": { bg: "#98D4E2", text: "#1a1a1a" },
-  "4":  { bg: "#C04191", text: "#ffffff" },
-  "5":  { bg: "#F28E42", text: "#ffffff" },
-  "6":  { bg: "#83C491", text: "#1a1a1a" },
-  "7":  { bg: "#F3A4BA", text: "#1a1a1a" },
+  "4": { bg: "#C04191", text: "#ffffff" },
+  "5": { bg: "#F28E42", text: "#ffffff" },
+  "6": { bg: "#83C491", text: "#1a1a1a" },
+  "7": { bg: "#F3A4BA", text: "#1a1a1a" },
   "7b": { bg: "#83C491", text: "#1a1a1a" },
-  "8":  { bg: "#CEADD2", text: "#1a1a1a" },
-  "9":  { bg: "#D5C900", text: "#1a1a1a" },
+  "8": { bg: "#CEADD2", text: "#1a1a1a" },
+  "9": { bg: "#D5C900", text: "#1a1a1a" },
   "10": { bg: "#C9910D", text: "#ffffff" },
   "11": { bg: "#8D5E2A", text: "#ffffff" },
   "12": { bg: "#00814F", text: "#ffffff" },
@@ -250,8 +250,8 @@ function legsToSteps(legs: BackendLeg[], stations: Station[]): RouteStep[] {
   return legs.map((leg): RouteStep => {
     const type: RouteStep["type"] =
       leg.edge_type === "transfer" ? "transfer"
-      : leg.edge_type === "walk"   ? "walk"
-      : "transit";
+        : leg.edge_type === "walk" ? "walk"
+          : "transit";
 
     const allNames = [leg.station_from, ...leg.intermediate_stations, leg.station_to];
     const geometry: [number, number][] = allNames
@@ -496,78 +496,6 @@ const api = {
   },
 };
 
-// ─── Demo / fallback data ─────────────────────────────────────────────────────
-
-const DEMO_STATIONS: Station[] = [
-  { id: "chatelet",    name: "Châtelet–Les Halles",    lat: 48.8604, lon: 2.3474, lines: ["1","4","7","11","14"] },
-  { id: "nation",      name: "Nation",                 lat: 48.8483, lon: 2.3961, lines: ["1","2","6","9"] },
-  { id: "gare-du-nord",name: "Gare du Nord",           lat: 48.8809, lon: 2.3553, lines: ["4","5"] },
-  { id: "opera",       name: "Opéra",                  lat: 48.8722, lon: 2.3316, lines: ["3","7","8"] },
-  { id: "republique",  name: "République",             lat: 48.8675, lon: 2.3633, lines: ["3","5","8","9","11"] },
-  { id: "bastille",    name: "Bastille",               lat: 48.8533, lon: 2.3692, lines: ["1","5","8"] },
-  { id: "montparnasse",name: "Montparnasse–Bienvenüe", lat: 48.8421, lon: 2.3222, lines: ["4","6","12","13"] },
-  { id: "saint-lazare",name: "Saint-Lazare",           lat: 48.8757, lon: 2.3250, lines: ["3","9","12","13","14"] },
-  { id: "invalides",   name: "Invalides",              lat: 48.8617, lon: 2.3133, lines: ["8","13"] },
-  { id: "defense",     name: "La Défense",             lat: 48.8913, lon: 2.2382, lines: ["1"] },
-  { id: "vincennes",   name: "Château de Vincennes",   lat: 48.8447, lon: 2.4390, lines: ["1"] },
-  { id: "gare-de-lyon",name: "Gare de Lyon",           lat: 48.8448, lon: 2.3739, lines: ["1","14"] },
-  { id: "hotel-de-ville",name: "Hôtel de Ville",       lat: 48.8576, lon: 2.3527, lines: ["1","11"] },
-  { id: "reuilly-diderot",name: "Reuilly–Diderot",     lat: 48.8496, lon: 2.3872, lines: ["1","8"] },
-];
-
-const DEMO_EDGES: GraphEdge[] = [
-  { source: "defense", target: "chatelet", line: "1" },
-  { source: "chatelet", target: "hotel-de-ville", line: "1" },
-  { source: "hotel-de-ville", target: "bastille", line: "1" },
-  { source: "bastille", target: "gare-de-lyon", line: "1" },
-  { source: "gare-de-lyon", target: "reuilly-diderot", line: "1" },
-  { source: "reuilly-diderot", target: "nation", line: "1" },
-  { source: "nation", target: "vincennes", line: "1" },
-  { source: "gare-du-nord", target: "chatelet", line: "4" },
-  { source: "chatelet", target: "montparnasse", line: "4" },
-  { source: "gare-du-nord", target: "republique", line: "5" },
-  { source: "republique", target: "bastille", line: "5" },
-  { source: "invalides", target: "opera", line: "8" },
-  { source: "opera", target: "bastille", line: "8" },
-  { source: "bastille", target: "reuilly-diderot", line: "8" },
-  { source: "saint-lazare", target: "opera", line: "9" },
-  { source: "opera", target: "republique", line: "9" },
-  { source: "republique", target: "nation", line: "9" },
-  { source: "chatelet", target: "republique", line: "11" },
-  { source: "saint-lazare", target: "montparnasse", line: "12" },
-  { source: "saint-lazare", target: "invalides", line: "13" },
-  { source: "invalides", target: "montparnasse", line: "13" },
-  { source: "saint-lazare", target: "chatelet", line: "14" },
-  { source: "chatelet", target: "gare-de-lyon", line: "14" },
-  { source: "gare-de-lyon", target: "nation", line: "14" },
-];
-
-const DEMO_OPTIONS: RouteOption[] = [
-  { option_index: 0, duration_minutes: 12, duration_realtime: 720, distance_km: 5.2, co2_grams: 28, n_transfers: 0, departure_time: "08:34", arrival_time: "08:46", lines: ["1"],      summary: "Métro 1 direct",   realtime_source: "STATIC" },
-  { option_index: 1, duration_minutes: 16, duration_realtime: 960, distance_km: 6.1, co2_grams: 32, n_transfers: 1, departure_time: "08:36", arrival_time: "08:52", lines: ["14","1"],  summary: "Métro 14 + Métro 1", realtime_source: "STATIC" },
-  { option_index: 2, duration_minutes: 31, duration_realtime: 1860,distance_km: 6.8, co2_grams: 52, n_transfers: 2, departure_time: "08:38", arrival_time: "09:09", lines: ["9","8"],   summary: "Métro 9 + Métro 8", realtime_source: "STATIC" },
-];
-
-const DEMO_ROUTE: RouteDetail = {
-  option_index: 0, duration_minutes: 12, distance_km: 5.2, co2_grams: 28,
-  n_transfers: 0, departure_time: "08:34", arrival_time: "08:46",
-  realtime_source: "STATIC",
-  steps: [{
-    type: "transit", line: "1",
-    from_station: "Châtelet–Les Halles", to_station: "Nation",
-    duration_minutes: 12, departure_time: "08:34", arrival_time: "08:46",
-    n_stops: 7, destination: "Château de Vincennes",
-    stops: ["Châtelet","Hôtel de Ville","Bastille","Gare de Lyon","Reuilly-Diderot","Nation"],
-    realtime_departures: [
-      { destination: "Château de Vincennes", time: "08:34", delay_minutes: 0 },
-      { destination: "Château de Vincennes", time: "08:40", delay_minutes: 2 },
-    ],
-    geometry: [[48.8604,2.3474],[48.8576,2.3527],[48.8533,2.3692],[48.8448,2.3739],[48.8496,2.3872],[48.8483,2.3961]],
-  }],
-};
-
-const DEMO_NETWORK: NetworkInfo = { status: "ok", n_nodes: 1842, n_edges: 4216, n_lines: 27, connected_components: 1 };
-
 // ─── Formatting helpers ───────────────────────────────────────────────────────
 
 function fmtMin(m: number) { return m < 60 ? `${m} min` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}`; }
@@ -577,9 +505,9 @@ function fmtDist(km: number) { return km < 1 ? `${Math.round(km * 1000)} m` : `$
 function RealtimeSourceBadge({ source }: { source?: string }) {
   if (!source || source === "STATIC") return null;
   const config: Record<string, { label: string; color: string }> = {
-    PRIM:  { label: "Temps réel",        color: "bg-green-500/15 text-green-400 border-green-500/20" },
-    GTFS:  { label: "Horaires planifiés", color: "bg-blue-500/15 text-blue-400 border-blue-500/20"  },
-    MIXED: { label: "Mixte",             color: "bg-yellow-500/15 text-yellow-400 border-yellow-500/20" },
+    PRIM: { label: "Temps réel", color: "bg-green-500/15 text-green-400 border-green-500/20" },
+    GTFS: { label: "Horaires planifiés", color: "bg-blue-500/15 text-blue-400 border-blue-500/20" },
+    MIXED: { label: "Mixte", color: "bg-yellow-500/15 text-yellow-400 border-yellow-500/20" },
   };
   const c = config[source] ?? { label: source, color: "bg-slate-500/15 text-slate-400 border-slate-500/20" };
   return (
@@ -595,8 +523,8 @@ function RealtimeSourceBadge({ source }: { source?: string }) {
 delete (L.Icon.Default.prototype as any)._getIconUrl;
 L.Icon.Default.mergeOptions({
   iconRetinaUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon-2x.png",
-  iconUrl:       "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png",
-  shadowUrl:     "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
+  iconUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png",
+  shadowUrl: "https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png",
 });
 
 function createStationIcon(color: string, isHighlighted = false, isDarkMode = false): L.DivIcon {
@@ -606,15 +534,15 @@ function createStationIcon(color: string, isHighlighted = false, isDarkMode = fa
   const svgSize = size + stroke * 2;
   const fillColor = isDarkMode ? "#12151e" : "white";
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgSize}" height="${svgSize}" viewBox="0 0 ${svgSize} ${svgSize}">
-    <circle cx="${svgSize/2}" cy="${svgSize/2}" r="${size/2}" fill="${fillColor}" stroke="${color}" stroke-width="${stroke}"/>
-    ${inner > 0 ? `<circle cx="${svgSize/2}" cy="${svgSize/2}" r="${inner}" fill="${color}"/>` : ""}
+    <circle cx="${svgSize / 2}" cy="${svgSize / 2}" r="${size / 2}" fill="${fillColor}" stroke="${color}" stroke-width="${stroke}"/>
+    ${inner > 0 ? `<circle cx="${svgSize / 2}" cy="${svgSize / 2}" r="${inner}" fill="${color}"/>` : ""}
   </svg>`;
-  return L.divIcon({ html: svg, className: "", iconSize: [svgSize, svgSize], iconAnchor: [svgSize/2, svgSize/2] });
+  return L.divIcon({ html: svg, className: "", iconSize: [svgSize, svgSize], iconAnchor: [svgSize / 2, svgSize / 2] });
 }
 
 function createPinIcon(fillColor: string, isDarkMode = false): L.DivIcon {
   const strokeColor = isDarkMode ? "#12151e" : "white";
-  const innerColor  = isDarkMode ? "#12151e" : "white";
+  const innerColor = isDarkMode ? "#12151e" : "white";
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="36" viewBox="0 0 28 36">
     <path d="M14 0C6.268 0 0 6.268 0 14c0 10.5 14 22 14 22S28 24.5 28 14C28 6.268 21.732 0 14 0z" fill="${fillColor}" stroke="${strokeColor}" stroke-width="2"/>
     <circle cx="14" cy="14" r="6" fill="${innerColor}"/>
@@ -661,7 +589,7 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
     (map as any)._tileLayer = tileLayer;
 
     networkLayerRef.current = L.layerGroup().addTo(map);
-    routeLayerRef.current   = L.layerGroup().addTo(map);
+    routeLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
     requestAnimationFrame(() => { map.invalidateSize({ animate: false }); setMapReady(true); });
 
@@ -742,7 +670,7 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
     });
 
     const firstStep = route.steps[0];
-    const lastStep  = route.steps[route.steps.length - 1];
+    const lastStep = route.steps[route.steps.length - 1];
     if (firstStep?.geometry?.length) {
       const og = firstStep.geometry[0];
       L.marker([og[0], og[1]], { icon: createPinIcon("#22c55e", isDarkMode), title: firstStep.from_station, zIndexOffset: 1000 })
@@ -778,11 +706,11 @@ function getSearchScore(station: Station, query: string): number {
   const cleanText = (str: string) =>
     str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
   const normName = cleanText(station.name);
-  let normQuery  = cleanText(query).replace(/\bst\b/g, "saint");
+  let normQuery = cleanText(query).replace(/\bst\b/g, "saint");
   if (!normQuery) return 0;
   let score = 0;
-  if (normName === normQuery)               score += 10000;
-  else if (normName.startsWith(normQuery))  score += 5000;
+  if (normName === normQuery) score += 10000;
+  else if (normName.startsWith(normQuery)) score += 5000;
   else if (normName.includes(" " + normQuery)) score += 2000;
   else {
     const strip = (s: string) => s.replace(/\s+/g, "");
@@ -1033,22 +961,22 @@ function StatCell({ value, label }: { value: string; label: string }) {
 type SidebarView = "search" | "network";
 
 export default function App() {
-  const [isDarkMode, setIsDarkMode]     = useState(false);
-  const [stations, setStations]         = useState<Station[]>([]);
-  const [edges, setEdges]               = useState<GraphEdge[]>([]);
-  const [from, setFrom]                 = useState("");
-  const [to, setTo]                     = useState("");
+  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [stations, setStations] = useState<Station[]>([]);
+  const [edges, setEdges] = useState<GraphEdge[]>([]);
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
   const [departureTime, setDepartureTime] = useState("");
-  const [showDepTime, setShowDepTime]   = useState(false);
-  const [options, setOptions]           = useState<RouteOption[] | null>(null);
-  const [selectedIdx, setSelectedIdx]   = useState<number | null>(null);
-  const [routeDetail, setRouteDetail]   = useState<RouteDetail | null>(null);
-  const [networkInfo, setNetworkInfo]   = useState<NetworkInfo | null>(null);
-  const [loading, setLoading]           = useState(false);
+  const [showDepTime, setShowDepTime] = useState(false);
+  const [options, setOptions] = useState<RouteOption[] | null>(null);
+  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+  const [routeDetail, setRouteDetail] = useState<RouteDetail | null>(null);
+  const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
+  const [loading, setLoading] = useState(false);
   const [networkLoading, setNetworkLoading] = useState(false);
-  const [error, setError]               = useState<string | null>(null);
-  const [backendOk, setBackendOk]       = useState<boolean | null>(null);
-  const [sidebarView, setSidebarView]   = useState<SidebarView>("search");
+  const [error, setError] = useState<string | null>(null);
+  const [backendOk, setBackendOk] = useState<boolean | null>(null);
+  const [sidebarView, setSidebarView] = useState<SidebarView>("search");
   const [expandedSteps, setExpandedSteps] = useState<Set<number>>(new Set());
 
   // Ref pour le polling refresh — stocke l'intervalle sans déclencher de re-render
@@ -1059,7 +987,7 @@ export default function App() {
     stations.forEach(s => {
       if (!s || !s.name) return;
       const line = s.lines?.[0] || "";
-      const key  = `${s.name}::${line}`;
+      const key = `${s.name}::${line}`;
       if (!map.has(key)) map.set(key, { id: s.id, name: s.name, lat: s.lat, lon: s.lon, lines: [line] });
     });
     return Array.from(map.values());
@@ -1069,18 +997,18 @@ export default function App() {
   useEffect(() => {
     api.stations()
       .then(data => { setStations(data); setBackendOk(true); })
-      .catch(() => { setBackendOk(false); setStations(DEMO_STATIONS); });
+      .catch(() => { setBackendOk(false); setStations([]); });
     api.edges()
       .then(data => setEdges(data))
-      .catch(() => setEdges(DEMO_EDGES));
+      .catch(() => setEdges([]));
   }, []);
 
   const loadNetworkInfo = useCallback(async () => {
     setNetworkLoading(true);
     try { setNetworkInfo(await api.connectivity()); }
-    catch { setNetworkInfo(backendOk === false ? DEMO_NETWORK : null); }
+    catch { setNetworkInfo(null); }
     finally { setNetworkLoading(false); }
-  }, [backendOk]);
+  }, []);
 
   useEffect(() => {
     if (sidebarView === "network") loadNetworkInfo();
@@ -1106,8 +1034,7 @@ export default function App() {
     if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
     try {
       if (!backendOk) {
-        await new Promise(r => setTimeout(r, 500));
-        setOptions(DEMO_OPTIONS);
+        setError("Le serveur est hors ligne. Impossible de rechercher un itinéraire.");
       } else {
         setOptions(await api.routeOptions(from, to, departureTime || undefined, stations));
       }
@@ -1126,8 +1053,7 @@ export default function App() {
     if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
     try {
       if (!backendOk) {
-        await new Promise(r => setTimeout(r, 300));
-        setRouteDetail({ ...DEMO_ROUTE, option_index: idx });
+        setError("Le serveur est hors ligne. Impossible de charger le détail du trajet.");
       } else {
         setRouteDetail(await api.route(from, to, idx, departureTime || undefined, stations));
       }
@@ -1154,7 +1080,7 @@ export default function App() {
     return () => {
       if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
     };
-  // On dépend uniquement de option_index pour ne pas relancer le polling à chaque refresh silencieux
+    // On dépend uniquement de option_index pour ne pas relancer le polling à chaque refresh silencieux
   }, [routeDetail?.option_index, backendOk]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const swap = () => { const t = from; setFrom(to); setTo(t); };
@@ -1199,8 +1125,8 @@ export default function App() {
         <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4" style={{ scrollbarWidth: "thin" }}>
 
           {backendOk === false && (
-            <div className="flex items-center gap-2 px-3 py-2.5 bg-amber-900/20 border border-amber-500/20 rounded-lg text-xs text-amber-400">
-              <WifiOff className="w-3.5 h-3.5 shrink-0" /><span>Backend hors ligne — mode démo activé</span>
+            <div className="flex items-center gap-2 px-3 py-2.5 bg-red-900/20 border border-red-500/20 rounded-lg text-xs text-red-400">
+              <WifiOff className="w-3.5 h-3.5 shrink-0" /><span>Le serveur est hors ligne. La recherche d'itinéraires est indisponible.</span>
             </div>
           )}
 
@@ -1362,7 +1288,7 @@ export default function App() {
           <span>Paris Go</span>
           <span className="flex items-center gap-1.5">
             <span className={`w-1.5 h-1.5 rounded-full ${backendOk === null ? "bg-yellow-500 animate-pulse" : backendOk ? "bg-green-500" : "bg-red-500"}`} />
-            {backendOk === null ? "Connexion…" : backendOk ? "Backend connecté" : "Mode démo"}
+            {backendOk === null ? "Connexion…" : backendOk ? "Backend connecté" : "Serveur hors ligne"}
           </span>
         </div>
       </aside>
