@@ -4,6 +4,7 @@ import {
   WifiOff, RefreshCw, ArrowLeftRight,
   Loader2, ChevronDown, ChevronUp, Network, Map as MapIcon,
   ArrowRight, X, Info, Train, Sun, Moon,
+  AlertTriangle, CheckCircle2,
 } from "lucide-react";
 import L from "leaflet";
 
@@ -151,7 +152,32 @@ interface NetworkInfo {
   connected_components?: number;
 }
 
+interface TrafficSeverity {
+  name: string;
+  effect: string;
+  color: string;
+  priority: number;
+}
+
+interface TrafficImpactedObject {
+  id: string;
+  name: string;
+  type: "line" | "stop_area" | "stop_point";
+}
+
+interface TrafficReport {
+  id: string;
+  status: string;
+  cause: string;
+  severity: TrafficSeverity;
+  title: string;
+  detail: string;
+  impacted_objects: TrafficImpactedObject[];
+  updated_at: string;
+}
+
 // ─── API client ───────────────────────────────────────────────────────────────
+
 
 class ApiError extends Error {
   constructor(public status: number, msg: string) { super(msg); }
@@ -494,7 +520,10 @@ const api = {
     if (formattedDep) p.set("departure_time", formattedDep);
     return apiFetch<any>(`/api/route/refresh?${p}`).then(res => parseRouteResponse(res, idx, dep, stations));
   },
+
+  trafficReports: () => apiFetch<TrafficReport[]>("/api/traffic/reports"),
 };
+
 
 // ─── Formatting helpers ───────────────────────────────────────────────────────
 
@@ -925,7 +954,7 @@ function NetworkPanel({ info, loading, onRefresh }: { info: NetworkInfo | null; 
         </div>
       ) : info ? (
         <div className="grid grid-cols-2 gap-2">
-          <StatCell value={info.n_nodes.toLocaleString()} label="Stations" />
+          <StatCell value={Math.floor(info.n_nodes / 2).toLocaleString()} label="Stations" />
           <StatCell value={info.n_edges.toLocaleString()} label="Connexions" />
           <StatCell value={String(info.n_lines)} label="Lignes" />
           <div className="bg-slate-50 dark:bg-[#1e2433] rounded-lg p-3 border border-slate-200 dark:border-white/8">
@@ -955,8 +984,321 @@ function StatCell({ value, label }: { value: string; label: string }) {
     </div>
   );
 }
+// ─── Helpers Info Trafic ────────────────────────────────────────────────────────
+
+function isTravaux(r: TrafficReport) {
+  const c = r.cause?.toLowerCase() || "";
+  const t = r.title.toLowerCase();
+  return c.includes("travaux") || t.includes("travaux");
+}
+
+function renderReportTitle(report: TrafficReport) {
+  const lines = Array.from(new Set(report.impacted_objects.filter(o => o.type === "line").map(o => o.name)));
+  let cleanTitle = report.title;
+  const colonIdx = cleanTitle.indexOf(":");
+  if (colonIdx !== -1) {
+    const prefix = cleanTitle.substring(0, colonIdx);
+    if (prefix.toLowerCase().includes("métro") || prefix.toLowerCase().includes("metro") || prefix.toLowerCase().includes("ligne")) {
+      cleanTitle = cleanTitle.substring(colonIdx + 1).trim();
+    }
+  }
+
+  return (
+    <div className="flex items-start gap-1.5 flex-wrap">
+      {lines.map(l => <LineBadge key={l} line={l} size="sm" />)}
+      <span className="font-bold leading-tight">{cleanTitle}</span>
+    </div>
+  );
+}
+
+// ─── RouteDisruptions ─────────────────────────────────────────────────────────
+
+function RouteDisruptions({ disruptions, routeLines }: { disruptions: TrafficReport[], routeLines: string[] }) {
+  const byLine = useMemo(() => {
+    const map = new Map<string, TrafficReport[]>();
+    disruptions.forEach(r => {
+      const lines = Array.from(new Set(r.impacted_objects.filter(o => o.type === "line" && routeLines.includes(o.name)).map(o => o.name)));
+      if (lines.length === 0) {
+        const key = "Général";
+        if (!map.has(key)) map.set(key, []);
+        map.get(key)!.push(r);
+      } else {
+        lines.forEach(l => {
+          if (!map.has(l)) map.set(l, []);
+          map.get(l)!.push(r);
+        });
+      }
+    });
+    const sorted = Array.from(map.entries()).sort((a, b) => {
+      const aList = a[1];
+      const bList = b[1];
+      const aHasPert = aList.some(r => !isTravaux(r));
+      const bHasPert = bList.some(r => !isTravaux(r));
+
+      if (aHasPert && !bHasPert) return -1;
+      if (!aHasPert && bHasPert) return 1;
+
+      const aPertCount = aList.filter(r => !isTravaux(r)).length;
+      const bPertCount = bList.filter(r => !isTravaux(r)).length;
+      if (aHasPert && bHasPert) {
+        if (aPertCount !== bPertCount) return bPertCount - aPertCount;
+        return bList.length - aList.length;
+      }
+      return bList.length - aList.length;
+    });
+
+    return sorted;
+  }, [disruptions, routeLines]);
+
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(byLine.length === 1 ? [byLine[0][0]] : []));
+
+  useEffect(() => {
+    if (byLine.length === 1) {
+      setExpanded(new Set([byLine[0][0]]));
+    }
+  }, [byLine]);
+
+  const toggle = (key: string) => {
+    const n = new Set(expanded);
+    n.has(key) ? n.delete(key) : n.add(key);
+    setExpanded(n);
+  };
+
+  return (
+    <div className="space-y-2 mt-3">
+      {byLine.map(([key, rawList]) => {
+        const isExp = expanded.has(key);
+        const list = [...rawList].sort((a, b) => (isTravaux(a) ? 1 : 0) - (isTravaux(b) ? 1 : 0));
+        const hasPerturbation = list.some(r => !isTravaux(r));
+        const bgClass = hasPerturbation ? "bg-red-500/10 dark:bg-red-500/5 border-red-500/20" : "bg-amber-500/10 dark:bg-amber-500/5 border-amber-500/20";
+        const textClass = hasPerturbation ? "text-red-700 dark:text-red-400" : "text-amber-700 dark:text-amber-400";
+        const hoverClass = hasPerturbation ? "hover:bg-red-500/10" : "hover:bg-amber-500/10";
+
+        return (
+          <div key={key} className={`border ${bgClass} rounded-xl overflow-hidden`}>
+            <button onClick={() => toggle(key)} className={`w-full flex items-center justify-between px-3 py-2.5 text-xs ${textClass} font-bold ${hoverClass} transition-colors`}>
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{key === "Général" ? "Perturbations stations" : `Ligne ${key}`} ({list.length})</span>
+              </div>
+              {isExp ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+            {isExp && (
+              <div className="px-2 pb-2 space-y-1.5">
+                {list.map((r, i) => {
+                  const trav = isTravaux(r);
+                  const itemBg = trav
+                    ? "bg-amber-50/70 border-amber-200/85 text-amber-950 dark:bg-amber-950/20 dark:border-amber-900/30 dark:text-amber-200"
+                    : "bg-red-50/70 border-red-200/85 text-red-950 dark:bg-red-950/20 dark:border-red-900/30 dark:text-red-200";
+                  return (
+                    <div key={r.id || i} className={`p-2.5 rounded-lg border text-xs flex flex-col gap-1.5 ${itemBg}`}>
+                      {renderReportTitle(r)}
+                      <p className="mt-0.5 text-[11px] text-slate-700 dark:text-slate-300 leading-snug whitespace-pre-line">{r.detail}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ─── Traffic Reports Widget ────────────────────────────────────────────────────
+
+interface TrafficReportsWidgetProps {
+  reports: TrafficReport[];
+}
+
+function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
+  const [isExpanded, setIsExpanded] = useState(false);
+  const [selectedLine, setSelectedLine] = useState<string | null>(null);
+
+  const metroLines = ["1", "2", "3", "3b", "4", "5", "6", "7", "7b", "8", "9", "10", "11", "12", "13", "14"];
+
+  const reportsByLine = useMemo(() => {
+    const map: Record<string, TrafficReport[]> = {};
+    metroLines.forEach(line => {
+      map[line] = reports.filter(r =>
+        r.impacted_objects.some(obj => obj.type === "line" && obj.name === line)
+      );
+    });
+    return map;
+  }, [reports]);
+
+  const getLineStatus = (line: string): "normal" | "delay" | "interrupted" => {
+    const lineReports = reportsByLine[line] || [];
+    if (lineReports.length === 0) return "normal";
+    const hasPerturbation = lineReports.some(r => !isTravaux(r));
+    return hasPerturbation ? "interrupted" : "delay";
+  };
+
+  const displayReports = useMemo(() => {
+    let filtered = reports;
+    if (selectedLine !== null) {
+      filtered = reports.filter(r =>
+        r.impacted_objects.some(obj => obj.type === "line" && obj.name === selectedLine)
+      );
+    }
+    const map = new Map<string, TrafficReport>();
+    for (const r of filtered) {
+      const key = `${r.title}-${r.detail}`;
+      if (map.has(key)) {
+        const existing = map.get(key)!;
+        const newObjs = [...existing.impacted_objects, ...r.impacted_objects];
+        const uniqueObjs = Array.from(new Map(newObjs.map(o => [o.id, o])).values());
+        map.set(key, { ...existing, impacted_objects: uniqueObjs });
+      } else {
+        map.set(key, { ...r });
+      }
+    }
+    return Array.from(map.values());
+  }, [reports, selectedLine]);
+
+  const hasDisruptions = reports.length > 0;
+
+  if (!isExpanded) {
+    return (
+      <button
+        onClick={() => setIsExpanded(true)}
+        className="absolute top-4 right-4 z-[1000] flex items-center gap-2 px-3 py-2 rounded-xl shadow-lg border text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-white/85 border-slate-200 hover:bg-white text-slate-800 dark:bg-slate-900/85 dark:border-white/10 dark:text-slate-200 dark:hover:bg-slate-900/95"
+        style={{ backdropFilter: "blur(8px)" }}
+      >
+        {hasDisruptions ? (() => {
+          const hasPerturbation = reports.some(r => !isTravaux(r));
+          const pingClass = hasPerturbation ? "bg-red-400" : "bg-amber-400";
+          const dotClass = hasPerturbation ? "bg-red-500" : "bg-amber-500";
+          return (
+            <>
+              <span className="relative flex h-2 w-2">
+                <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${pingClass} opacity-75`}></span>
+                <span className={`relative inline-flex rounded-full h-2 w-2 ${dotClass}`}></span>
+              </span>
+              <span className="text-xs">
+                {reports.length} perturbation{reports.length > 1 ? "s" : ""}
+              </span>
+            </>
+          );
+        })() : (
+          <>
+            <span className="h-2 w-2 rounded-full bg-green-500" />
+            <span className="text-xs">Trafic normal</span>
+          </>
+        )}
+      </button>
+    );
+  }
+
+  return (
+    <div
+      className="absolute top-4 right-4 z-[1000] w-[340px] rounded-2xl shadow-2xl border flex flex-col max-h-[80vh] overflow-hidden bg-white/90 border-slate-200/80 dark:bg-slate-900/90 dark:border-white/10"
+      style={{ backdropFilter: "blur(12px)" }}
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200/80 dark:border-white/10">
+        <div className="flex items-center gap-1.5 text-slate-800 dark:text-white">
+          <Info className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+          <span className="font-bold text-sm">Info Trafic Métro</span>
+        </div>
+        <button
+          onClick={() => {
+            setIsExpanded(false);
+            setSelectedLine(null);
+          }}
+          className="text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white transition-colors p-1"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* Grid of Lines */}
+      <div className="p-3 border-b border-slate-200/60 dark:border-white/5">
+        <div className="grid grid-cols-6 gap-2">
+          {metroLines.map(line => {
+            const status = getLineStatus(line);
+            const isSelected = selectedLine === line;
+            return (
+              <button
+                key={line}
+                onClick={() => setSelectedLine(isSelected ? null : line)}
+                className={`relative flex items-center justify-center p-1 rounded-lg border transition-all cursor-pointer ${isSelected
+                  ? "bg-blue-600/10 border-blue-500/50 dark:bg-blue-500/10 dark:border-blue-400/50 ring-1 ring-blue-500/30"
+                  : "bg-white/50 border-slate-200 hover:bg-white/80 hover:border-slate-300 dark:bg-slate-800/40 dark:border-white/5 dark:hover:bg-slate-800/80"
+                  }`}
+              >
+                <LineBadge line={line} size="sm" />
+                {status === "delay" && (
+                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 border border-white dark:border-slate-900 rounded-full" />
+                )}
+                {status === "interrupted" && (
+                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border border-white dark:border-slate-900 rounded-full" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+        {selectedLine && (
+          <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-1">
+            <span>Filtre : Ligne {selectedLine}</span>
+            <button
+              onClick={() => setSelectedLine(null)}
+              className="text-blue-600 dark:text-blue-400 hover:underline"
+            >
+              Afficher tout
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* List of Reports */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-2.5 min-h-[150px] max-h-[300px] bg-slate-50/50 dark:bg-slate-950/20" style={{ scrollbarWidth: "thin" }}>
+        {displayReports.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-6 text-center text-slate-500 dark:text-slate-400">
+            <span className="text-xs">Aucune perturbation à signaler</span>
+            {selectedLine && (
+              <span className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5">sur la ligne {selectedLine}</span>
+            )}
+          </div>
+        ) : (
+          displayReports
+            .sort((a, b) => (isTravaux(a) ? 1 : 0) - (isTravaux(b) ? 1 : 0))
+            .map(report => {
+              const trav = isTravaux(report);
+              return (
+                <div
+                  key={report.id}
+                  className={`p-2.5 rounded-xl border text-xs flex flex-col gap-1.5 ${!trav
+                    ? "bg-red-50/70 border-red-200/85 text-red-950 dark:bg-red-950/20 dark:border-red-900/30 dark:text-red-200"
+                    : "bg-amber-50/70 border-amber-200/85 text-amber-950 dark:bg-amber-950/20 dark:border-amber-900/30 dark:text-amber-200"
+                    }`}
+                >
+                  <div className="flex items-start justify-between gap-1">
+                    {renderReportTitle(report)}
+                    <span
+                      className={`text-[9px] uppercase font-extrabold px-1.5 py-0.5 rounded shrink-0 ${!trav
+                        ? "bg-red-200/80 text-red-800 dark:bg-red-900/50 dark:text-red-300"
+                        : "bg-amber-200/80 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300"
+                        }`}
+                    >
+                      {report.cause}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-700 dark:text-slate-300 leading-snug whitespace-pre-line mt-0.5">
+                    {report.detail}
+                  </p>
+                </div>
+              )
+            })
+        )}
+      </div>
+    </div>
+  );
+}
 
 // ─── App ──────────────────────────────────────────────────────────────────────
+
 
 type SidebarView = "search" | "network";
 
@@ -978,6 +1320,7 @@ export default function App() {
   const [backendOk, setBackendOk] = useState<boolean | null>(null);
   const [sidebarView, setSidebarView] = useState<SidebarView>("search");
   const [expandedSteps, setExpandedSteps] = useState<Set<number>>(new Set());
+  const [trafficReports, setTrafficReports] = useState<TrafficReport[]>([]);
 
   // Ref pour le polling refresh — stocke l'intervalle sans déclencher de re-render
   const refreshIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -993,7 +1336,7 @@ export default function App() {
     return Array.from(map.values());
   }, [stations]);
 
-  // Bootstrap: vérifier le backend, charger stations + edges
+  // Bootstrap: vérifier le backend, charger stations + edges + trafic
   useEffect(() => {
     api.stations()
       .then(data => { setStations(data); setBackendOk(true); })
@@ -1001,7 +1344,11 @@ export default function App() {
     api.edges()
       .then(data => setEdges(data))
       .catch(() => setEdges([]));
+    api.trafficReports()
+      .then(data => setTrafficReports(data))
+      .catch(() => setTrafficReports([]));
   }, []);
+
 
   const loadNetworkInfo = useCallback(async () => {
     setNetworkLoading(true);
@@ -1089,6 +1436,43 @@ export default function App() {
   });
 
   const selectedLines = options?.find(o => o.option_index === selectedIdx)?.lines ?? [];
+
+  const routeLines = useMemo(() => {
+    if (!routeDetail) return [];
+    return routeDetail.steps.filter(s => s.type === "transit" && s.line).map(s => s.line!);
+  }, [routeDetail]);
+
+  const routeStations = useMemo(() => {
+    if (!routeDetail) return [];
+    const stationsSet = new Set<string>();
+    routeDetail.steps.forEach(s => {
+      if (s.from_station) stationsSet.add(s.from_station);
+      if (s.to_station) stationsSet.add(s.to_station);
+      s.stops?.forEach(stopName => stationsSet.add(stopName));
+    });
+    return Array.from(stationsSet);
+  }, [routeDetail]);
+
+  const relevantDisruptions = useMemo(() => {
+    if (!routeDetail) return [];
+    const filtered = trafficReports.filter(r =>
+      r.impacted_objects.some(obj => {
+        if (obj.type === "line") {
+          return routeLines.includes(obj.name);
+        } else {
+          return routeStations.some(sName => sName.toLowerCase().includes(obj.name.toLowerCase()) || obj.name.toLowerCase().includes(sName.toLowerCase()));
+        }
+      })
+    );
+    const seen = new Set<string>();
+    return filtered.filter(r => {
+      const key = `${r.title}-${r.detail}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [routeDetail, trafficReports, routeLines, routeStations]);
+
 
   return (
     <div className={`flex h-screen overflow-hidden ${isDarkMode ? "dark" : ""}`}
@@ -1257,8 +1641,14 @@ export default function App() {
                     </div>
                   )}
 
+                  {/* Perturbations sur le trajet */}
+                  {relevantDisruptions.length > 0 && (
+                    <RouteDisruptions disruptions={relevantDisruptions} routeLines={routeLines} />
+                  )}
+
                   {/* Étapes */}
                   <div className="bg-slate-100 dark:bg-[#1a1e2b] rounded-xl border border-slate-200 dark:border-white/8 px-4 pt-3 pb-1">
+
                     {routeDetail.steps.map((step, i) => {
                       const hideFromStation = i > 0 && step.from_station === routeDetail.steps[i - 1].from_station;
                       return (
@@ -1297,7 +1687,11 @@ export default function App() {
       <main className="flex-1 relative overflow-hidden">
         <CustomMap route={routeDetail} stations={deduplicatedStations} rawStations={stations} edges={edges} isDarkMode={isDarkMode} />
 
+        {/* Widget d'informations trafic */}
+        <TrafficReportsWidget reports={trafficReports} />
+
         {/* Pill de résumé flottante */}
+
         {routeDetail && (
           <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[1000] pointer-events-none">
             <div className="flex items-center gap-3 px-4 py-2.5 rounded-full shadow-2xl text-sm font-medium text-slate-900 dark:text-white border border-slate-200 dark:border-white/10"

@@ -29,8 +29,11 @@ from schemas import (
     RouteOptionsResponse,
     RouteResponse,
     StationNodeOut,
+    TrafficReportOut,
 )
 from temporal_routing import warmup_schedule_index
+import traffic_service
+
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +170,19 @@ def get_realtime_departures(
 ) -> list[RealtimeDepartureOut]:
     departures = fetch_realtime_departures(stop_id, line_id=line_id, debug=False)
     return [RealtimeDepartureOut(**d) for d in departures]
+
+
+@app.get(
+    "/api/traffic/reports",
+    responses={503: {"description": "Graphe métro non initialisé"}},
+)
+def get_traffic_reports() -> list[TrafficReportOut]:
+    graph_data = getattr(app.state, "graph_data", None)
+    if graph_data is None:
+        raise HTTPException(status_code=503, detail="Données GTFS non chargées")
+    reports = traffic_service.get_traffic_reports(graph_data)
+    return [TrafficReportOut(**r) for r in reports]
+
 
 
 # ---------------------------------------------------------------------------
