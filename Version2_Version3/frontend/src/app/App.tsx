@@ -9,7 +9,7 @@ import L from "leaflet";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
-const API_BASE = "http://192.168.1.95:8000";
+const API_BASE = "http://localhost:8000";
 const TILE_SIZE = 256;
 
 // ─── Line colors (RATP / SNCF official) ──────────────────────────────────────
