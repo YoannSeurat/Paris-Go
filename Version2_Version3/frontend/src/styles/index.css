@@ -147,3 +147,29 @@ input[type="file"] {
 .dark .leaflet-control-attribution a {
   color: #38bdf8 !important;
 }
+
+/* ────────────────────────────────────────────────────────────
+   Mobile bottom-sheet: prevent overscroll propagation to map
+   ──────────────────────────────────────────────────────────── */
+.mobile-panel-content {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* ────────────────────────────────────────────────────────────
+   iOS safe area: footer stays above home indicator
+   ──────────────────────────────────────────────────────────── */
+@supports (padding: max(0px)) {
+  .safe-bottom {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  }
+}
+
+/* Hide scrollbars but keep functionality */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;  /* IE and Edge */
+  scrollbar-width: none;  /* Firefox */
+}

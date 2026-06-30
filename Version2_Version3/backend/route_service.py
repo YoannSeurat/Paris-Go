@@ -180,6 +180,9 @@ def build_route_options_response(
             )
         )
 
+    # Sort options by best travel time (duration_realtime)
+    route_options.sort(key=lambda x: x.duration_realtime)
+
     return RouteOptionsResponse(
         source=source,
         target=target,

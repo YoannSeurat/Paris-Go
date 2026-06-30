@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useIsMobile } from "./components/ui/use-mobile";
 import {
   Search, Navigation2, Clock, Leaf, AlertCircle,
   WifiOff, RefreshCw, ArrowLeftRight,
@@ -532,17 +533,18 @@ function fmtCO2(g: number) { return g < 1000 ? `${g} g` : `${(g / 1000).toFixed(
 function fmtDist(km: number) { return km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1)} km`; }
 
 function RealtimeSourceBadge({ source }: { source?: string }) {
+  const isMobile = useIsMobile();
   if (!source || source === "STATIC") return null;
-  const config: Record<string, { label: string; color: string }> = {
-    PRIM: { label: "Temps réel", color: "bg-green-500/15 text-green-400 border-green-500/20" },
-    GTFS: { label: "Horaires planifiés", color: "bg-blue-500/15 text-blue-400 border-blue-500/20" },
-    MIXED: { label: "Mixte", color: "bg-yellow-500/15 text-yellow-400 border-yellow-500/20" },
+  const config: Record<string, { label: string; shortLabel: string; color: string }> = {
+    PRIM: { label: "Temps réel", shortLabel: "Live", color: "bg-green-500/15 text-green-400 border-green-500/20" },
+    GTFS: { label: "Horaires planifiés", shortLabel: "Planifié", color: "bg-blue-500/15 text-blue-400 border-blue-500/20" },
+    MIXED: { label: "Mixte", shortLabel: "Mixte", color: "bg-yellow-500/15 text-yellow-400 border-yellow-500/20" },
   };
-  const c = config[source] ?? { label: source, color: "bg-slate-500/15 text-slate-400 border-slate-500/20" };
+  const c = config[source] ?? { label: source, shortLabel: source, color: "bg-slate-500/15 text-slate-400 border-slate-500/20" };
   return (
     <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border ${c.color}`}>
       <span className="w-1 h-1 rounded-full bg-current" />
-      {c.label}
+      {isMobile ? c.shortLabel : c.label}
     </span>
   );
 }
@@ -587,9 +589,10 @@ interface MapProps {
   rawStations: Station[];
   edges: GraphEdge[];
   isDarkMode?: boolean;
+  isMobile?: boolean;
 }
 
-function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps) {
+function CustomMap({ route, stations, rawStations, edges, isDarkMode, isMobile }: MapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const networkLayerRef = useRef<L.LayerGroup | null>(null);
@@ -670,9 +673,16 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
         .addTo(netLayer);
     });
     if (validStations.length > 0) {
-      map.fitBounds(L.latLngBounds(validStations.map(s => [s.lat, s.lon] as L.LatLngTuple)), { padding: [30, 30], maxZoom: 14, animate: false });
+      const paddingTL: L.PointExpression = [20, 20];
+      const paddingBR: L.PointExpression = isMobile ? [20, window.innerHeight * 0.45] : [20, 20];
+      map.fitBounds(L.latLngBounds(validStations.map(s => [s.lat, s.lon] as L.LatLngTuple)), {
+        paddingTopLeft: paddingTL,
+        paddingBottomRight: paddingBR,
+        maxZoom: 14,
+        animate: false
+      });
     }
-  }, [mapReady, route, stations, edges, stationById, isDarkMode]);
+  }, [mapReady, route, stations, edges, stationById, isDarkMode, isMobile]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -710,8 +720,17 @@ function CustomMap({ route, stations, rawStations, edges, isDarkMode }: MapProps
       L.marker([dg[0], dg[1]], { icon: createPinIcon("#ef4444", isDarkMode), title: lastStep.to_station, zIndexOffset: 1000 })
         .bindTooltip(lastStep.to_station, { permanent: false, direction: "top", className: "custom-tooltip" }).addTo(routeLayer);
     }
-    if (allPts.length > 0) map.fitBounds(L.latLngBounds(allPts), { padding: [60, 60], maxZoom: 16, animate: true });
-  }, [mapReady, route, stations, isDarkMode]);
+    if (allPts.length > 0) {
+      const paddingTL: L.PointExpression = [40, 40];
+      const paddingBR: L.PointExpression = isMobile ? [40, window.innerHeight * 0.45] : [40, 40];
+      map.fitBounds(L.latLngBounds(allPts), {
+        paddingTopLeft: paddingTL,
+        paddingBottomRight: paddingBR,
+        maxZoom: 16,
+        animate: true
+      });
+    }
+  }, [mapReady, route, stations, isDarkMode, isMobile]);
 
   return <div ref={containerRef} style={{ width: "100%", height: "100%", background: isDarkMode ? "#0e1118" : "#f1f5f9", minHeight: 0 }} />;
 }
@@ -752,8 +771,9 @@ function getSearchScore(station: Station, query: string): number {
 
 // ─── StationInput ─────────────────────────────────────────────────────────────
 
-function StationInput({ value, onChange, placeholder, stations, icon }: {
+function StationInput({ value, onChange, placeholder, stations, icon, onFocus }: {
   value: string; onChange: (v: string) => void; placeholder: string; stations: Station[]; icon: React.ReactNode;
+  onFocus?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState(value);
@@ -777,19 +797,19 @@ function StationInput({ value, onChange, placeholder, stations, icon }: {
 
   return (
     <div ref={ref} className="relative">
-      <div className="flex items-center gap-2 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2.5 focus-within:border-blue-500/50 transition-colors">
+      <div className="flex items-center gap-3 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 md:py-2.5 focus-within:border-blue-500/50 transition-colors">
         <span className="shrink-0">{icon}</span>
-        <input value={query} onChange={e => { setQuery(e.target.value); setOpen(true); }} onFocus={() => setOpen(true)}
-          placeholder={placeholder} className="bg-transparent outline-none text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:text-slate-500 w-full" />
-        {query && <button onClick={clear} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors shrink-0"><X className="w-3.5 h-3.5" /></button>}
+        <input value={query} onChange={e => { setQuery(e.target.value); setOpen(true); onFocus?.(); }} onFocus={() => { setOpen(true); onFocus?.(); }}
+          placeholder={placeholder} className="bg-transparent outline-none text-base md:text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:text-slate-500 w-full" />
+        {query && <button onClick={clear} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors shrink-0 p-1"><X className="w-4 h-4 md:w-3.5 md:h-3.5" /></button>}
       </div>
       {open && matches.length > 0 && (
-        <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden">
+        <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-xl shadow-2xl overflow-hidden">
           {matches.map(s => (
             <button key={s.id}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
+              className="w-full flex items-center gap-3 px-4 py-3 md:px-3 md:py-2 text-base md:text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
               onMouseDown={e => { e.preventDefault(); setQuery(s.name); onChange(s.name); setOpen(false); }}>
-              <Navigation2 className="w-3.5 h-3.5 text-slate-600 dark:text-slate-500 shrink-0" />
+              <Navigation2 className="w-4 h-4 md:w-3.5 md:h-3.5 text-slate-600 dark:text-slate-500 shrink-0" />
               <span className="flex-1 truncate">{s.name}</span>
               <div className="flex gap-1 shrink-0">{s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}</div>
             </button>
@@ -944,8 +964,8 @@ function NetworkPanel({ info, loading, onRefresh }: { info: NetworkInfo | null; 
     <div className="space-y-3">
       <div className="flex items-center justify-between">
         <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Réseau</span>
-        <button onClick={onRefresh} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors p-1">
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+        <button onClick={onRefresh} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors p-2.5 md:p-1">
+          <RefreshCw className={`w-4 h-4 md:w-3.5 md:h-3.5 ${loading ? "animate-spin" : ""}`} />
         </button>
       </div>
       {loading ? (
@@ -1163,7 +1183,7 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
     return (
       <button
         onClick={() => setIsExpanded(true)}
-        className="absolute top-4 right-4 z-[1000] flex items-center gap-2 px-3 py-2 rounded-xl shadow-lg border text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-white/85 border-slate-200 hover:bg-white text-slate-800 dark:bg-slate-900/85 dark:border-white/10 dark:text-slate-200 dark:hover:bg-slate-900/95"
+        className="fixed md:absolute top-4 right-4 z-[1000] flex items-center gap-2 px-4 py-3 md:px-3 md:py-2 rounded-xl shadow-lg border text-base md:text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-white/85 border-slate-200 hover:bg-white text-slate-800 dark:bg-slate-900/85 dark:border-white/10 dark:text-slate-200 dark:hover:bg-slate-900/95"
         style={{ backdropFilter: "blur(8px)" }}
       >
         {hasDisruptions ? (() => {
@@ -1193,7 +1213,7 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
 
   return (
     <div
-      className="absolute top-4 right-4 z-[1000] w-[340px] rounded-2xl shadow-2xl border flex flex-col max-h-[80vh] overflow-hidden bg-white/90 border-slate-200/80 dark:bg-slate-900/90 dark:border-white/10"
+      className="fixed md:absolute top-4 right-4 z-[1000] w-[calc(100vw-2rem)] md:w-[340px] rounded-2xl shadow-2xl border flex flex-col max-h-[80vh] overflow-hidden bg-white/90 border-slate-200/80 dark:bg-slate-900/90 dark:border-white/10"
       style={{ backdropFilter: "blur(12px)" }}
     >
       {/* Header */}
@@ -1207,15 +1227,15 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
             setIsExpanded(false);
             setSelectedLine(null);
           }}
-          className="text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white transition-colors p-1"
+          className="text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white transition-colors p-2.5 md:p-1"
         >
-          <X className="w-4 h-4" />
+          <X className="w-5 h-5 md:w-4 md:h-4" />
         </button>
       </div>
 
       {/* Grid of Lines */}
       <div className="p-3 border-b border-slate-200/60 dark:border-white/5">
-        <div className="grid grid-cols-6 gap-2">
+        <div className="grid grid-cols-4 md:grid-cols-6 gap-2">
           {metroLines.map(line => {
             const status = getLineStatus(line);
             const isSelected = selectedLine === line;
@@ -1223,7 +1243,7 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
               <button
                 key={line}
                 onClick={() => setSelectedLine(isSelected ? null : line)}
-                className={`relative flex items-center justify-center p-1 rounded-lg border transition-all cursor-pointer ${isSelected
+                className={`relative flex items-center justify-center p-2.5 md:p-1 rounded-lg border transition-all cursor-pointer ${isSelected
                   ? "bg-blue-600/10 border-blue-500/50 dark:bg-blue-500/10 dark:border-blue-400/50 ring-1 ring-blue-500/30"
                   : "bg-white/50 border-slate-200 hover:bg-white/80 hover:border-slate-300 dark:bg-slate-800/40 dark:border-white/5 dark:hover:bg-slate-800/80"
                   }`}
@@ -1303,6 +1323,8 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
 type SidebarView = "search" | "network";
 
 export default function App() {
+  const isMobile = useIsMobile();
+  const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [stations, setStations] = useState<Station[]>([]);
   const [edges, setEdges] = useState<GraphEdge[]>([]);
@@ -1321,9 +1343,73 @@ export default function App() {
   const [sidebarView, setSidebarView] = useState<SidebarView>("search");
   const [expandedSteps, setExpandedSteps] = useState<Set<number>>(new Set());
   const [trafficReports, setTrafficReports] = useState<TrafficReport[]>([]);
+  const [customHeight, setCustomHeight] = useState<number | null>(null);
+  const hasDraggedRef = useRef(false);
+  const contentRef = useRef<HTMLDivElement>(null);
 
   // Ref pour le polling refresh — stocke l'intervalle sans déclencher de re-render
   const refreshIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    hasDraggedRef.current = false;
+    const target = e.currentTarget;
+    try {
+      target.setPointerCapture(e.pointerId);
+    } catch (err) {}
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      hasDraggedRef.current = true;
+      const height = window.innerHeight - moveEvent.clientY;
+      const minHeight = 64; // 4rem peek height
+      const maxHeight = window.innerHeight * 0.85;
+      const clampedHeight = Math.max(minHeight, Math.min(maxHeight, height));
+      setCustomHeight(clampedHeight);
+    };
+
+    const onPointerUp = (upEvent: PointerEvent) => {
+      try {
+        target.releasePointerCapture(upEvent.pointerId);
+      } catch (err) {}
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+
+      setCustomHeight(prev => {
+        if (prev === null) return null;
+        const threshold = 180; // snap threshold
+        if (prev < threshold) {
+          setIsPanelOpen(false);
+        } else {
+          setIsPanelOpen(true);
+        }
+        return null;
+      });
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+  }, []);
+
+  const handleInputFocus = useCallback((type: "from" | "to") => {
+    if (!isMobile) return;
+    setIsPanelOpen(true);
+    setTimeout(() => {
+      if (!contentRef.current) return;
+      const inputs = contentRef.current.querySelectorAll("input");
+      const targetInput = type === "from" ? inputs[0] : inputs[1];
+      if (targetInput) {
+        const container = contentRef.current;
+        const targetRect = targetInput.getBoundingClientRect();
+        const containerRect = container.getBoundingClientRect();
+        const relativeTop = targetRect.top - containerRect.top + container.scrollTop;
+        
+        container.scrollTo({
+          top: relativeTop - 16,
+          behavior: "smooth"
+        });
+      }
+    }, 150);
+  }, [isMobile]);
 
   const deduplicatedStations = useMemo(() => {
     const map = new Map<string, Station>();
@@ -1384,6 +1470,7 @@ export default function App() {
         setError("Le serveur est hors ligne. Impossible de rechercher un itinéraire.");
       } else {
         setOptions(await api.routeOptions(from, to, departureTime || undefined, stations));
+        if (isMobile) setIsPanelOpen(true);
       }
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) setOptions([]);
@@ -1391,7 +1478,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [from, to, departureTime, backendOk, stations]);
+  }, [from, to, departureTime, backendOk, stations, isMobile]);
 
   const selectOption = useCallback(async (idx: number) => {
     setSelectedIdx(idx);
@@ -1403,11 +1490,12 @@ export default function App() {
         setError("Le serveur est hors ligne. Impossible de charger le détail du trajet.");
       } else {
         setRouteDetail(await api.route(from, to, idx, departureTime || undefined, stations));
+        if (isMobile) setIsPanelOpen(true);
       }
     } catch (e: any) {
       setError("Impossible de charger le détail du trajet : " + (e?.message || String(e)));
     }
-  }, [from, to, departureTime, backendOk, stations]);
+  }, [from, to, departureTime, backendOk, stations, isMobile]);
 
   // Polling refresh toutes les 30s quand un détail est affiché
   useEffect(() => {
@@ -1475,11 +1563,56 @@ export default function App() {
 
 
   return (
-    <div className={`flex h-screen overflow-hidden ${isDarkMode ? "dark" : ""}`}
+    <div className={`flex flex-col md:flex-row h-screen overflow-hidden relative ${isDarkMode ? "dark" : ""}`}
       style={{ fontFamily: "Inter, system-ui, sans-serif", background: isDarkMode ? "#0e1118" : "#f8fafc" }}>
 
       {/* ── Sidebar ── */}
-      <aside className="w-[360px] shrink-0 flex flex-col overflow-hidden border-r bg-white dark:bg-[#12151e] border-slate-200 dark:border-white/8">
+      <aside
+        role="complementary"
+        aria-label="Panneau de navigation"
+        className={[
+          // shared
+          "flex flex-col overflow-hidden bg-white dark:bg-[#12151e] border-slate-200 dark:border-white/8",
+          // mobile: fixed bottom-sheet
+          "fixed bottom-0 left-0 right-0 z-[2000]",
+          "rounded-t-2xl border-t shadow-2xl",
+          customHeight !== null ? "transition-none translate-y-0" : "transition-transform duration-300 ease-in-out",
+          customHeight !== null ? "" : (isPanelOpen ? "translate-y-0" : "translate-y-[calc(100%-4rem)]"),
+          "max-h-[85vh]",
+          // tablet: static sidebar, narrower
+          "md:relative md:translate-y-0 md:max-h-full",
+          "md:rounded-none md:border-t-0 md:border-r md:shadow-none",
+          "md:w-[320px] md:shrink-0",
+          // desktop: full sidebar width
+          "lg:w-[360px]",
+        ].join(" ")}
+        style={
+          isMobile
+            ? {
+                height: customHeight !== null ? `${customHeight}px` : undefined,
+                maxHeight: customHeight !== null ? "none" : undefined,
+              }
+            : undefined
+        }
+      >
+
+        {/* Mobile drag handle */}
+        <button
+          className="md:hidden flex justify-center pt-3 pb-3 w-full shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 select-none touch-none cursor-ns-resize"
+          onPointerDown={handlePointerDown}
+          onClick={(e) => {
+            if (hasDraggedRef.current) {
+              e.preventDefault();
+              e.stopPropagation();
+              return;
+            }
+            setIsPanelOpen(v => !v);
+          }}
+          aria-label={isPanelOpen ? "Réduire le panneau" : "Agrandir le panneau"}
+          aria-expanded={isPanelOpen}
+        >
+          <div className="w-14 h-1.5 rounded-full bg-slate-300 dark:bg-white/20" aria-hidden="true" />
+        </button>
 
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b shrink-0 border-slate-200 dark:border-white/8">
@@ -1491,22 +1624,22 @@ export default function App() {
           </div>
           <div className="flex items-center gap-0.5">
             <button onClick={() => setSidebarView("search")}
-              className={`p-1.5 rounded-md transition-colors ${sidebarView === "search" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300"}`}
-              title="Recherche"><MapIcon className="w-4 h-4" /></button>
+              className={`p-2.5 md:p-1.5 rounded-md transition-colors ${sidebarView === "search" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300"}`}
+              title="Recherche"><MapIcon className="w-5 h-5 md:w-4 md:h-4" /></button>
             <button onClick={() => setSidebarView("network")}
-              className={`p-1.5 rounded-md transition-colors ${sidebarView === "network" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300"}`}
-              title="Réseau"><Network className="w-4 h-4" /></button>
-            <div className="w-px h-4 bg-slate-200 dark:bg-white/10 mx-1" />
+              className={`p-2.5 md:p-1.5 rounded-md transition-colors ${sidebarView === "network" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300"}`}
+              title="Réseau"><Network className="w-5 h-5 md:w-4 md:h-4" /></button>
+            <div className="w-px h-5 bg-slate-200 dark:bg-white/10 mx-1" />
             <button onClick={() => setIsDarkMode(!isDarkMode)}
-              className="p-1.5 rounded-md transition-colors text-slate-600 dark:text-slate-500 hover:text-slate-900 dark:text-white hover:bg-slate-200 dark:hover:bg-white/10"
+              className="p-2.5 md:p-1.5 rounded-md transition-colors text-slate-600 dark:text-slate-500 hover:text-slate-900 dark:text-white hover:bg-slate-200 dark:hover:bg-white/10"
               title={isDarkMode ? "Thème clair" : "Thème sombre"}>
-              {isDarkMode ? <Sun className="w-4 h-4 text-yellow-500" /> : <Moon className="w-4 h-4" />}
+              {isDarkMode ? <Sun className="w-5 h-5 text-yellow-500" /> : <Moon className="w-5 h-5 md:w-4 md:h-4" />}
             </button>
           </div>
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4" style={{ scrollbarWidth: "thin" }}>
+        <div ref={contentRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4 mobile-panel-content" style={{ scrollbarWidth: "thin" }}>
 
           {backendOk === false && (
             <div className="flex items-center gap-2 px-3 py-2.5 bg-red-900/20 border border-red-500/20 rounded-lg text-xs text-red-400">
@@ -1517,36 +1650,38 @@ export default function App() {
           {sidebarView === "search" && (
             <>
               {/* Formulaire */}
-              <div className="space-y-2">
+              <div className="space-y-2.5 md:space-y-2">
                 <StationInput value={from} onChange={v => { setFrom(v); if (options) reset(); }}
                   placeholder="Station de départ" stations={deduplicatedStations}
-                  icon={<div className="w-2 h-2 rounded-full bg-green-400" />} />
+                  icon={<div className="w-2.5 h-2.5 rounded-full bg-green-400" />}
+                  onFocus={() => handleInputFocus("from")} />
                 <div className="flex items-center gap-2">
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
-                  <button onClick={swap} className="p-1.5 rounded-md bg-slate-100 dark:bg-white/5 hover:bg-slate-200 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:text-white transition-colors">
-                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                  <button onClick={swap} className="p-2 md:p-1.5 rounded-md bg-slate-100 dark:bg-white/5 hover:bg-slate-200 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:text-white transition-colors">
+                    <ArrowLeftRight className="w-4 h-4 md:w-3.5 md:h-3.5" />
                   </button>
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
                 </div>
                 <StationInput value={to} onChange={v => { setTo(v); if (options) reset(); }}
                   placeholder="Station d'arrivée" stations={deduplicatedStations}
-                  icon={<div className="w-2 h-2 rounded-full bg-red-400" />} />
+                  icon={<div className="w-2.5 h-2.5 rounded-full bg-red-400" />}
+                  onFocus={() => handleInputFocus("to")} />
 
                 <div>
                   <button onClick={() => setShowDepTime(v => !v)}
-                    className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1">
-                    <Clock className="w-3 h-3" />
+                    className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1.5 px-2 md:p-0">
+                    <Clock className="w-3.5 h-3.5 md:w-3 md:h-3" />
                     {showDepTime ? "Retirer l'heure" : "Heure de départ"}
                   </button>
                   {showDepTime && (
                     <input type="time" value={departureTime} onChange={e => setDepartureTime(e.target.value)}
-                      className="mt-1.5 w-full bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-white outline-none focus:border-blue-500/50 transition-colors font-mono" />
+                      className="mt-1.5 w-full bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 md:py-2 md:px-3 text-base md:text-sm text-slate-900 dark:text-white outline-none focus:border-blue-500/50 transition-colors font-mono" />
                   )}
                 </div>
 
                 <button onClick={search} disabled={!from || !to || loading}
-                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#0066cc] dark:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
-                  {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                  className="w-full flex items-center justify-center gap-2.5 py-3.5 md:py-2.5 rounded-xl text-base md:text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#0066cc] dark:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
+                  {loading ? <Loader2 className="w-5 h-5 md:w-4 md:h-4 animate-spin" /> : <Search className="w-5 h-5 md:w-4 md:h-4" />}
                   {loading ? "Recherche…" : "Rechercher"}
                 </button>
               </div>
@@ -1574,7 +1709,7 @@ export default function App() {
                     <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                       {options.length} option{options.length > 1 ? "s" : ""}
                     </span>
-                    <button onClick={reset} className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors">
+                    <button onClick={reset} className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2">
                       Effacer
                     </button>
                   </div>
@@ -1589,7 +1724,7 @@ export default function App() {
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <button onClick={() => { setRouteDetail(null); setSelectedIdx(null); }}
-                      className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors">
+                      className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2.5 bg-slate-100 dark:bg-white/5 md:bg-transparent rounded-lg flex items-center gap-1">
                       ← Options
                     </button>
                     <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -1674,7 +1809,7 @@ export default function App() {
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 border-t text-[11px] text-slate-600 flex items-center justify-between shrink-0 border-slate-200 dark:border-white/8">
+        <div className="safe-bottom px-4 py-3 border-t text-[11px] text-slate-600 flex items-center justify-between shrink-0 border-slate-200 dark:border-white/8">
           <span>Paris Go</span>
           <span className="flex items-center gap-1.5">
             <span className={`w-1.5 h-1.5 rounded-full ${backendOk === null ? "bg-yellow-500 animate-pulse" : backendOk ? "bg-green-500" : "bg-red-500"}`} />
@@ -1684,8 +1819,11 @@ export default function App() {
       </aside>
 
       {/* ── Carte ── */}
-      <main className="flex-1 relative overflow-hidden">
-        <CustomMap route={routeDetail} stations={deduplicatedStations} rawStations={stations} edges={edges} isDarkMode={isDarkMode} />
+      <main
+        aria-label="Carte du réseau de transport"
+        className="absolute inset-0 md:relative md:h-auto md:flex-1 z-0"
+      >
+        <CustomMap route={routeDetail} stations={deduplicatedStations} rawStations={stations} edges={edges} isDarkMode={isDarkMode} isMobile={isMobile} />
 
         {/* Widget d'informations trafic */}
         <TrafficReportsWidget reports={trafficReports} />
@@ -1693,16 +1831,16 @@ export default function App() {
         {/* Pill de résumé flottante */}
 
         {routeDetail && (
-          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-[1000] pointer-events-none">
-            <div className="flex items-center gap-3 px-4 py-2.5 rounded-full shadow-2xl text-sm font-medium text-slate-900 dark:text-white border border-slate-200 dark:border-white/10"
+          <div className="absolute bottom-[4.5rem] md:bottom-6 left-1/2 -translate-x-1/2 z-[1000] pointer-events-none w-full flex justify-center px-4">
+            <div className="flex items-center justify-center gap-2.5 md:gap-3 px-4 py-2.5 rounded-full shadow-2xl text-xs md:text-sm font-medium text-slate-900 dark:text-white border border-slate-200 dark:border-white/10 max-w-[90vw] md:max-w-none"
               style={{ background: isDarkMode ? "rgba(18,21,30,0.92)" : "rgba(255,255,255,0.92)", backdropFilter: "blur(8px)" }}>
-              <span className="font-mono">{routeDetail.departure_time} → {routeDetail.arrival_time}</span>
-              <span className="text-slate-400 dark:text-white/25">|</span>
-              <div className="flex items-center gap-1">
+              <span className="font-mono whitespace-nowrap shrink-0">{routeDetail.departure_time} → {routeDetail.arrival_time}</span>
+              <span className="text-slate-400 dark:text-white/25 shrink-0">|</span>
+              <div className="flex items-center justify-center gap-1 overflow-x-auto no-scrollbar py-0.5 max-w-[60px] sm:max-w-[120px] md:max-w-none shrink-0">
                 {selectedLines.map((l, i) => <LineBadge key={i} line={l} size="sm" />)}
               </div>
-              <span className="text-slate-400 dark:text-white/25">|</span>
-              <span className="text-green-400 flex items-center gap-1">
+              <span className="text-slate-400 dark:text-white/25 shrink-0">|</span>
+              <span className="text-green-500 dark:text-green-400 flex items-center gap-1 whitespace-nowrap shrink-0">
                 <Leaf className="w-3.5 h-3.5" />{fmtCO2(routeDetail.co2_grams)}
               </span>
               <RealtimeSourceBadge source={routeDetail.realtime_source} />
