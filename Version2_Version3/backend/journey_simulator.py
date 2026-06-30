@@ -335,6 +335,11 @@ class JourneySimulator:
             self._gtfs_fallback,
         )
 
+        rt_departures = self._filter_departures_after(
+            rt_departures,
+            current_time,
+        )
+
         # Filtrer les departs PRIM par destination : ne garder que ceux dont le
         # terminus correspond au headsign de l'arete (ex: "Villejuif - Louis Aragon").
         # Sans ce filtre, les metros allant vers Mairie d'Ivry s'affichent aussi.
@@ -391,7 +396,7 @@ class JourneySimulator:
             wait_seconds=wait_seconds,
             travel_seconds=static_seconds,
             intermediate_stations=intermediate,
-            realtime_departures=rt_departures[:3],   # max 3 pour le frontend
+            realtime_departures=rt_departures[:5],   # max 3 pour le frontend
             realtime_source=used_src,
         )
 
@@ -545,3 +550,31 @@ class JourneySimulator:
             legs=[],
             realtime_source=SOURCE_STATIC,
         )
+    
+    @staticmethod
+    def _filter_departures_after(
+        departures: list[dict],
+        arrival_time: datetime,
+    ) -> list[dict]:
+
+        valid = []
+
+        for dep in departures:
+
+            expected = dep.get("expected") or dep.get("aimed")
+
+            if not expected:
+                continue
+
+            try:
+                dt = datetime.fromisoformat(
+                    expected.replace("Z", "+00:00")
+                )
+
+            except Exception:
+                continue
+
+            if dt >= arrival_time:
+                valid.append(dep)
+
+        return valid
