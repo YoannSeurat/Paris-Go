@@ -22,6 +22,13 @@ input[type="submit"],
 input[type="reset"],
 input[type="file"] {
   cursor: pointer;
+  user-select: none;
+}
+
+img {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 /* ────────────────────────────────────────────────────────────
@@ -49,6 +56,7 @@ input[type="file"] {
   line-height: 1.5;
   background: #f1f5f9;
 }
+
 .dark .leaflet-container {
   background: #0e1118;
 }
@@ -68,6 +76,7 @@ input[type="file"] {
   box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06) !important;
   white-space: nowrap;
 }
+
 /* Arrow of the tooltip */
 .custom-tooltip::before {
   border-top-color: #ffffff !important;
@@ -79,6 +88,7 @@ input[type="file"] {
   color: #f8fafc !important;
   box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.5), 0 4px 6px -4px rgb(0 0 0 / 0.5) !important;
 }
+
 .dark .custom-tooltip::before {
   border-top-color: #1e293b !important;
 }
@@ -90,6 +100,7 @@ input[type="file"] {
   border: 1px solid rgba(0, 0, 0, 0.08) !important;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08) !important;
 }
+
 .dark .leaflet-bar {
   border: 1px solid rgba(255, 255, 255, 0.1) !important;
   box-shadow: 0 4px 12px rgb(0 0 0 / 0.4) !important;
@@ -105,10 +116,12 @@ input[type="file"] {
   font-size: 16px !important;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
+
 .leaflet-bar a:hover {
   background-color: #f1f5f9 !important;
   color: #0f172a !important;
 }
+
 .leaflet-bar a.leaflet-disabled {
   background-color: #f8fafc !important;
   color: #cbd5e1 !important;
@@ -120,10 +133,12 @@ input[type="file"] {
   color: #94a3b8 !important;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
 }
+
 .dark .leaflet-bar a:hover {
   background-color: #2e374d !important;
   color: #f8fafc !important;
 }
+
 .dark .leaflet-bar a.leaflet-disabled {
   background-color: #12151e !important;
   color: #334155 !important;
@@ -136,6 +151,7 @@ input[type="file"] {
   padding: 3px 6px !important;
   border-radius: 4px 0 0 0 !important;
 }
+
 .leaflet-control-attribution a {
   color: #0284c7 !important;
 }
@@ -144,6 +160,7 @@ input[type="file"] {
   background: rgba(14, 17, 24, 0.85) !important;
   color: #64748b !important;
 }
+
 .dark .leaflet-control-attribution a {
   color: #38bdf8 !important;
 }
@@ -169,7 +186,10 @@ input[type="file"] {
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
 .no-scrollbar {
-  -ms-overflow-style: none;  /* IE and Edge */
-  scrollbar-width: none;  /* Firefox */
+  -ms-overflow-style: none;
+  /* IE and Edge */
+  scrollbar-width: none;
+  /* Firefox */
 }

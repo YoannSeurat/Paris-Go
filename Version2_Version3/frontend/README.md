@@ -1,5 +1,5 @@
 
-  # Paris Go Frontend
+  # Paris'Go Frontend
 
   ### Running the code
 

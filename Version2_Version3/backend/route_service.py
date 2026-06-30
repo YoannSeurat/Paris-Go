@@ -16,7 +16,8 @@ Fonctions supprimées par rapport à l'ancienne version :
   - extract_path_segments       → absorbée par JourneySimulator
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
@@ -122,6 +123,77 @@ def _get_options(graph, source: str, target: str, max_options: int) -> list[tupl
 # Fonctions publiques appelées par main.py
 # ---------------------------------------------------------------------------
 
+def make_gtfs_fallback(graph_data: dict, current_time: datetime):
+    def gtfs_fallback(stop_id: str, route_id: str) -> list[dict]:
+        try:
+            trips_df = graph_data.get("trips")
+            stop_times_df = graph_data.get("stop_times")
+            if trips_df is None or stop_times_df is None or trips_df.empty or stop_times_df.empty:
+                return []
+
+            route_trips = trips_df[trips_df["route_id"] == route_id]
+            if route_trips.empty:
+                return []
+
+            trip_ids = set(route_trips["trip_id"])
+            stop_times = stop_times_df[
+                (stop_times_df["trip_id"].isin(trip_ids)) &
+                (stop_times_df["stop_id"] == stop_id)
+            ].copy()
+            if stop_times.empty:
+                return []
+
+            stop_times = stop_times.merge(
+                route_trips[["trip_id", "service_id", "trip_headsign"]],
+                on="trip_id",
+                how="left"
+            )
+
+            from temporal_routing import get_active_service_ids, _parse_gtfs_time_to_seconds
+
+            paris_tz = ZoneInfo("Europe/Paris")
+            nonlocal current_time
+            if current_time.tzinfo is None:
+                current_time = current_time.replace(tzinfo=timezone.utc)
+
+            current_time_paris = current_time.astimezone(paris_tz)
+
+            departures = []
+            for offset in [0, 1]:
+                service_date = current_time_paris.date() + timedelta(days=offset)
+                active_services = get_active_service_ids(graph_data, service_date)
+                day_stops = stop_times[stop_times["service_id"].isin(active_services)]
+                for row in day_stops.itertuples():
+                    dep_seconds = _parse_gtfs_time_to_seconds(row.departure_time)
+                    if dep_seconds is None:
+                        continue
+                    dep_dt = datetime.combine(service_date, datetime.min.time(), tzinfo=paris_tz) + timedelta(seconds=dep_seconds)
+                    if dep_dt >= current_time_paris:
+                        departures.append({
+                            "line": route_id,
+                            "destination": str(getattr(row, "trip_headsign", "") or ""),
+                            "expected": dep_dt.isoformat(),
+                            "aimed": dep_dt.isoformat(),
+                            "dep_dt": dep_dt
+                        })
+
+            departures.sort(key=lambda d: d["dep_dt"])
+            return [
+                {
+                    "line": d["line"],
+                    "destination": d["destination"],
+                    "expected": d["expected"],
+                    "aimed": d["aimed"]
+                }
+                for d in departures[:5]
+            ]
+        except Exception as e:
+            print(f"[GTFS FALLBACK] Error for stop={stop_id}, route={route_id}: {e}")
+            return []
+
+    return gtfs_fallback
+
+
 def build_route_options_response(
     graph,
     source: str,
@@ -144,7 +216,8 @@ def build_route_options_response(
 
     options = _get_options(graph, source, target, max_options)
 
-    simulator = JourneySimulator(graph, graph_data or {}) if graph_data else None
+    fallback = make_gtfs_fallback(graph_data, departure_time) if graph_data else None
+    simulator = JourneySimulator(graph, graph_data or {}, gtfs_fallback=fallback) if graph_data else None
 
     route_options = []
     for index, (duration_static, path) in enumerate(options):
@@ -220,7 +293,8 @@ def build_route_response(
     distance_km, co2e_g = _compute_impact(graph, path)
 
     if graph_data:
-        simulator = JourneySimulator(graph, graph_data)
+        fallback = make_gtfs_fallback(graph_data, departure_time)
+        simulator = JourneySimulator(graph, graph_data, gtfs_fallback=fallback)
         journey = simulator.simulate(
             path,
             departure_time,
