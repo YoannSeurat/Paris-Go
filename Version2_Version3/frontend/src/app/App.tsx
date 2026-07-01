@@ -358,6 +358,56 @@ function legsToSteps(legs: BackendLeg[], stations: Station[]): RouteStep[] {
   });
 }
 
+// Comme legsToSteps mais gère les legs walk avec geometry déjà présente
+// (utilisé pour le mode adresse où la géométrie vient de l'API walking)
+function legsToStepsWithWalk(
+    legs: (BackendLeg & { geometry?: [number,number][]; distance_m?: number })[],
+    stations: Station[]
+  ): RouteStep[] {
+    const coordsByName: Record<string, [number, number]> = {};
+    stations.forEach(s => {
+      if (s.name && s.lat && s.lon) coordsByName[s.name] = [s.lat, s.lon];
+    });
+    const getCoords = (name: string): [number, number] => coordsByName[name] ?? [0, 0];
+
+    return legs.map((leg): RouteStep => {
+      const type: RouteStep["type"] =
+        leg.edge_type === "transfer" ? "transfer"
+        : leg.edge_type === "walk"   ? "walk"
+        : "transit";
+
+      // Pour les legs walk du mode adresse : géométrie déjà fournie par walking_service
+      let geometry: [number, number][] | undefined;
+      if ((leg as any).geometry && (leg as any).geometry.length >= 2) {
+        geometry = (leg as any).geometry;
+      } else {
+        const allNames = [leg.station_from, ...leg.intermediate_stations, leg.station_to];
+        const pts = allNames.map(getCoords).filter(([lat, lon]) => lat !== 0 || lon !== 0);
+        geometry = pts.length >= 2 ? pts : undefined;
+      }
+
+      return {
+        type,
+        line: leg.line_name || undefined,
+        from_station: leg.station_from,
+        to_station: leg.station_to,
+        duration_minutes: Math.round(leg.travel_seconds / 60),
+        departure_time: formatIsoToTime(leg.departure_time),
+        arrival_time: formatIsoToTime(leg.arrival_time),
+        wait_minutes: leg.wait_seconds > 0 ? Math.round(leg.wait_seconds / 60) : undefined,
+        n_stops: leg.intermediate_stations.length + 1,
+        stops: type === "transit" ? [leg.station_from, ...leg.intermediate_stations, leg.station_to] : undefined,
+        destination: leg.direction || undefined,
+        geometry,
+        distance_km: (leg as any).distance_m ? (leg as any).distance_m / 1000 : undefined,
+        realtime_departures: leg.realtime_departures?.length > 0
+          ? leg.realtime_departures.map(parseRealtimeDeparture)
+          : undefined,
+        realtime_source: leg.realtime_source,
+      };
+    });
+  }
+
 // Fallback : reconstruit les steps depuis le path brut (ancien format)
 function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
   if (!path || path.length === 0) return [];
@@ -1690,6 +1740,7 @@ export default function App() {
   const contentRef = useRef<HTMLDivElement>(null);
   const [inputMode, setInputMode]       = useState<InputMode>("station");
   const [addressResult, setAddressResult] = useState<AddressRouteResponse | null>(null);
+  const [selectedAddressOption, setSelectedAddressOption] = useState<AddressRouteOption | null>(null);
 
   // Ref pour le polling refresh — stocke l'intervalle sans déclencher de re-render
   const refreshIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -1794,7 +1845,8 @@ export default function App() {
   const reset = useCallback(() => {
     setOptions(null);
     setRouteDetail(null);
-    setAddressResult(null);   // ← manquant
+    setAddressResult(null);
+    setSelectedAddressOption(null);  // ← ajouter
     setSelectedIdx(null);
     setError(null);
     setExpandedSteps(new Set());
@@ -1851,6 +1903,71 @@ export default function App() {
       setError("Impossible de charger le détail du trajet : " + (e?.message || String(e)));
     }
   }, [from, to, departureTime, backendOk, stations, isMobile]);
+
+  const selectAddressOption = useCallback((opt: AddressRouteOption) => {
+    setSelectedAddressOption(opt);
+
+    // Construire un RouteDetail depuis les legs déjà simulés
+    // pour réutiliser le même composant d'affichage que le mode station
+    const allLegs = [
+      ...(opt.walk_to_first ? [{
+        edge_type: "walk",
+        line_name: "",
+        station_from: opt.walk_to_first.from_label,
+        station_to: opt.walk_to_first.to_label,
+        travel_seconds: opt.walk_to_first.duration_seconds,
+        wait_seconds: 0,
+        departure_time: opt.departure_time,
+        arrival_time: "",
+        direction: "",
+        intermediate_stations: [],
+        realtime_departures: [],
+        realtime_source: "STATIC",
+        stop_id_from: "",
+        stop_id_to: "",
+        line_id: "",
+        geometry: opt.walk_to_first.geometry,
+        distance_m: opt.walk_to_first.distance_m,
+      } as BackendLeg & { geometry?: [number,number][]; distance_m?: number }] : []),
+      ...opt.legs,
+      ...(opt.walk_from_last ? [{
+        edge_type: "walk",
+        line_name: "",
+        station_from: opt.walk_from_last.from_label,
+        station_to: opt.walk_from_last.to_label,
+        travel_seconds: opt.walk_from_last.duration_seconds,
+        wait_seconds: 0,
+        departure_time: "",
+        arrival_time: opt.arrival_time,
+        direction: "",
+        intermediate_stations: [],
+        realtime_departures: [],
+        realtime_source: "STATIC",
+        stop_id_from: "",
+        stop_id_to: "",
+        line_id: "",
+        geometry: opt.walk_from_last.geometry,
+        distance_m: opt.walk_from_last.distance_m,
+      } as BackendLeg & { geometry?: [number,number][]; distance_m?: number }] : []),
+    ];
+
+    // Convertir en RouteStep avec géométrie pour la carte
+    const steps = legsToStepsWithWalk(allLegs, stations);
+
+    setRouteDetail({
+      option_index: opt.option_index,
+      duration_minutes: Math.round(opt.total_seconds / 60),
+      distance_km: 0,
+      co2_grams: 0,
+      n_transfers: opt.legs.filter(l => l.edge_type === "transfer").length,
+      departure_time: formatIsoToTime(opt.departure_time),
+      arrival_time: formatIsoToTime(opt.arrival_time),
+      steps,
+      realtime_source: opt.realtime_source,
+    });
+
+    if (isMobile) setIsPanelOpen(true);
+  }, [stations, isMobile]);
 
   // Polling refresh toutes les 30s quand un détail est affiché
   useEffect(() => {
@@ -2106,22 +2223,29 @@ export default function App() {
                 </div>
               )}
 
-              {/* Résultats mode adresse */}
-              {addressResult && addressResult.options.length > 0 && (
+              {/* Résultats mode adresse — liste */}
+              {addressResult && addressResult.options.length > 0 && !routeDetail && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                       {addressResult.options.length} option{addressResult.options.length > 1 ? "s" : ""}
                     </span>
-                    <button onClick={reset} className="text-xs text-slate-500 hover:text-slate-300 transition-colors">
+                    <button onClick={() => { reset(); setSelectedAddressOption(null); }}
+                      className="text-xs text-slate-500 hover:text-slate-300 transition-colors py-1 px-2">
                       Effacer
                     </button>
                   </div>
                   {addressResult.options.map(opt => (
-                    <div key={opt.option_index}
-                      className="bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/8 rounded-xl px-4 py-3 space-y-2">
-                      
-                      {/* En-tête option */}
+                    <button
+                      key={opt.option_index}
+                      onClick={() => selectAddressOption(opt)}
+                      className={`w-full text-left bg-slate-50 dark:bg-[#1e2433] border rounded-xl px-4 py-3 space-y-2 transition-all
+                        hover:border-blue-500/40 hover:bg-slate-100 dark:hover:bg-white/5
+                        ${selectedAddressOption?.option_index === opt.option_index
+                          ? "border-blue-500/50 ring-1 ring-blue-500/30 bg-blue-600/10"
+                          : "border-slate-200 dark:border-white/8"}`}
+                    >
+                      {/* contenu identique à avant */}
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex-1">
                           {opt.is_walk_only ? (
@@ -2148,9 +2272,7 @@ export default function App() {
                               )}
                             </div>
                           )}
-                          <div className="flex items-center gap-1.5 mt-1">
-                            <RealtimeSourceBadge source={opt.realtime_source} />
-                          </div>
+                          <RealtimeSourceBadge source={opt.realtime_source} />
                         </div>
                         <div className="text-right shrink-0">
                           <div className="text-lg font-semibold text-slate-900 dark:text-white font-mono">
@@ -2161,15 +2283,12 @@ export default function App() {
                           </div>
                         </div>
                       </div>
-
-                      {/* Détail marche + stations */}
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5">
                         {opt.walk_to_first && (
                           <div className="flex items-center gap-1.5">
                             <span>🚶</span>
                             <span>{opt.walk_to_first.from_label.split(",")[0]} → {opt.walk_to_first.to_label}</span>
-                            <span className="text-slate-600">·</span>
-                            <span>{Math.round(opt.walk_to_first.distance_m)} m</span>
+                            <span>· {Math.round(opt.walk_to_first.distance_m)} m</span>
                           </div>
                         )}
                         {opt.legs.filter(l => l.edge_type === "travel").map((l, i) => (
@@ -2183,12 +2302,11 @@ export default function App() {
                           <div className="flex items-center gap-1.5">
                             <span>🚶</span>
                             <span>{opt.walk_from_last.from_label} → {opt.walk_from_last.to_label.split(",")[0]}</span>
-                            <span className="text-slate-600">·</span>
-                            <span>{Math.round(opt.walk_from_last.distance_m)} m</span>
+                            <span>· {Math.round(opt.walk_from_last.distance_m)} m</span>
                           </div>
                         )}
                       </div>
-                    </div>
+                    </button>
                   ))}
                 </div>
               )}
@@ -2197,7 +2315,12 @@ export default function App() {
               {routeDetail && (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between">
-                    <button onClick={() => { setRouteDetail(null); setSelectedIdx(null); }}
+                    <button
+                      onClick={() => {
+                        setRouteDetail(null);
+                        setSelectedIdx(null);
+                        setSelectedAddressOption(null);
+                      }}
                       className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2.5 dark:bg-white/5 md:bg-blue-100 rounded-lg flex items-center gap-1">
                       <ChevronLeft className="w-3 h-3" /> Options
                     </button>
