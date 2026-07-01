@@ -1,0 +1,312 @@
+"""
+address_routing_service.py
+
+Orchestrateur du calcul d'itinéraire depuis/vers des adresses libres.
+
+Flux :
+  1. Géocoder origin et destination
+  2. Trouver les stations proches de chaque point
+  3. Pour chaque combinaison station_départ × station_arrivée :
+       a. Calcul trajet à pied origin → station_départ
+       b. Dijkstra station_départ → station_arrivée
+       c. Calcul trajet à pied station_arrivée → destination
+       d. Simulation temporelle du trajet complet
+  4. Si les points sont assez proches → ajouter une option 100% à pied
+  5. Trier les options par durée totale
+"""
+
+from datetime import datetime, timezone, timedelta
+
+import networkx as nx
+
+from geocoding_service import geocode, GeocodedAddress
+from graph_builder import shortest_path_options_by_name, find_nodes_by_station_name
+from journey_simulator import JourneySimulator, SimulatedJourney, SimulatedLeg
+from walking_service import (
+    WalkLeg,
+    compute_walk_leg,
+    find_nearby_stations,
+    is_walkable,
+    NearbyStation,
+    WALK_ONLY_MAX_KM,
+    walk_duration_seconds,
+    haversine_m,
+)
+from prim_cache import SOURCE_STATIC, SOURCE_GTFS, SOURCE_PRIM, SOURCE_MIXED
+
+
+# ---------------------------------------------------------------------------
+# Constantes
+# ---------------------------------------------------------------------------
+
+MAX_NEARBY_STATIONS   = 3    # stations candidates de chaque côté
+MAX_METRO_OPTIONS     = 3    # options Dijkstra par paire de stations
+MAX_TOTAL_OPTIONS     = 5    # options retournées à l'utilisateur
+NEARBY_RADIUS_KM      = 1.2  # rayon de recherche des stations proches
+
+
+# ---------------------------------------------------------------------------
+# Types de sortie
+# ---------------------------------------------------------------------------
+
+class AddressRouteOption:
+    """Un itinéraire complet : marche + métro + marche."""
+
+    def __init__(
+        self,
+        option_index: int,
+        origin: GeocodedAddress,
+        destination: GeocodedAddress,
+        walk_to_first: WalkLeg | None,
+        journey: SimulatedJourney | None,
+        walk_from_last: WalkLeg | None,
+        is_walk_only: bool = False,
+    ):
+        self.option_index   = option_index
+        self.origin         = origin
+        self.destination    = destination
+        self.walk_to_first  = walk_to_first
+        self.journey        = journey
+        self.walk_from_last = walk_from_last
+        self.is_walk_only   = is_walk_only
+
+        # Calcul des totaux
+        walk_in  = walk_to_first.duration_seconds  if walk_to_first  else 0
+        walk_out = walk_from_last.duration_seconds if walk_from_last else 0
+        metro    = journey.total_seconds           if journey        else 0
+
+        self.total_seconds        = walk_in + metro + walk_out
+        self.walk_to_seconds      = walk_in
+        self.metro_seconds        = metro
+        self.walk_from_seconds    = walk_out
+        self.distance_walk_m      = (
+            (walk_to_first.distance_m  if walk_to_first  else 0) +
+            (walk_from_last.distance_m if walk_from_last else 0)
+        )
+        self.realtime_source      = journey.realtime_source if journey else SOURCE_STATIC
+
+        # Heure de départ et d'arrivée finales
+        if journey:
+            self.departure_time = journey.departure_time - timedelta(seconds=walk_in)
+            self.arrival_time   = journey.arrival_time   + timedelta(seconds=walk_out)
+        else:
+            self.departure_time = datetime.now(timezone.utc)
+            self.arrival_time   = self.departure_time + timedelta(seconds=self.total_seconds)
+
+
+# ---------------------------------------------------------------------------
+# Construction des legs de marche en SimulatedLeg
+# ---------------------------------------------------------------------------
+
+def _walk_leg_to_simulated(
+    walk: WalkLeg,
+    departure_time: datetime,
+) -> SimulatedLeg:
+    """Convertit un WalkLeg en SimulatedLeg compatible avec JourneySimulator."""
+    arrival_time = departure_time + timedelta(seconds=walk.duration_seconds)
+    return SimulatedLeg(
+        line_id="",
+        line_name="",
+        stop_id_from="",
+        stop_id_to="",
+        station_from=walk.from_label,
+        station_to=walk.to_label,
+        edge_type="walk",
+        direction="",
+        departure_time=departure_time,
+        arrival_time=arrival_time,
+        wait_seconds=0,
+        travel_seconds=walk.duration_seconds,
+        intermediate_stations=[],
+        realtime_departures=[],
+        realtime_source=SOURCE_STATIC,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Orchestrateur principal
+# ---------------------------------------------------------------------------
+
+def compute_address_route(
+    origin_address: str,
+    destination_address: str,
+    departure_time: datetime,
+    graph: nx.Graph,
+    graph_data: dict,
+    max_options: int = MAX_TOTAL_OPTIONS,
+    use_osrm: bool = True,
+) -> list[AddressRouteOption]:
+    """
+    Calcule les meilleures options d'itinéraire entre deux adresses libres.
+
+    Retourne une liste d'AddressRouteOption triée par durée totale croissante.
+    Retourne une liste vide si le géocodage échoue pour l'une des deux adresses.
+    """
+    if departure_time.tzinfo is None:
+        departure_time = departure_time.replace(tzinfo=timezone.utc)
+
+    # --- 1. Géocodage ---
+    print(f"[ADDRESS ROUTING] Géocodage : '{origin_address}' → '{destination_address}'")
+    origin = geocode(origin_address)
+    if origin is None:
+        print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse de départ : '{origin_address}'")
+        return []
+
+    destination = geocode(destination_address)
+    if destination is None:
+        print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse d'arrivée : '{destination_address}'")
+        return []
+
+    print(f"[ADDRESS ROUTING] {origin.label} ({origin.lat:.4f},{origin.lon:.4f})"
+          f" → {destination.label} ({destination.lat:.4f},{destination.lon:.4f})")
+
+    options: list[AddressRouteOption] = []
+    simulator = JourneySimulator(graph, graph_data)
+
+    # --- 2. Option 100% à pied si assez proche ---
+    if is_walkable(origin.lat, origin.lon, destination.lat, destination.lon):
+        walk_only = compute_walk_leg(
+            origin.lat, origin.lon,
+            destination.lat, destination.lon,
+            from_label=origin.label,
+            to_label=destination.label,
+            use_osrm=use_osrm,
+        )
+        options.append(AddressRouteOption(
+            option_index=0,
+            origin=origin,
+            destination=destination,
+            walk_to_first=walk_only,
+            journey=None,
+            walk_from_last=None,
+            is_walk_only=True,
+        ))
+        print(f"[ADDRESS ROUTING] Option à pied : {walk_only.duration_seconds // 60} min, {walk_only.distance_m:.0f} m")
+
+    # --- 3. Stations proches de chaque point ---
+    stations_near_origin = find_nearby_stations(
+        origin.lat, origin.lon, graph,
+        max_results=MAX_NEARBY_STATIONS,
+        radius_km=NEARBY_RADIUS_KM,
+        use_osrm=use_osrm,
+    )
+    stations_near_dest = find_nearby_stations(
+        destination.lat, destination.lon, graph,
+        max_results=MAX_NEARBY_STATIONS,
+        radius_km=NEARBY_RADIUS_KM,
+        use_osrm=use_osrm,
+    )
+
+    if not stations_near_origin:
+        print("[ADDRESS ROUTING] Aucune station dans le rayon de l'origine")
+        return options
+
+    if not stations_near_dest:
+        print("[ADDRESS ROUTING] Aucune station dans le rayon de la destination")
+        return options
+
+    print(f"[ADDRESS ROUTING] {len(stations_near_origin)} stations proches de l'origine, "
+          f"{len(stations_near_dest)} de la destination")
+
+    # --- 4. Pour chaque paire (station_départ × station_arrivée) ---
+    seen_paths: set[tuple] = set()  # éviter les doublons
+
+    for src_station in stations_near_origin:
+        for dst_station in stations_near_dest:
+
+            # Ignorer si même station physique
+            if src_station.station_name == dst_station.station_name:
+                continue
+
+            walk_in  = src_station.walk_leg
+            walk_out = dst_station.walk_leg
+
+            if walk_in is None or walk_out is None:
+                continue
+
+            # Calculer l'heure à laquelle on arrive à la station de départ
+            metro_departure = departure_time + timedelta(seconds=walk_in.duration_seconds)
+
+            # Mise à jour des labels de marche
+            walk_in  = WalkLeg(
+                from_label=origin.label,
+                to_label=src_station.station_name,
+                from_lat=origin.lat, from_lon=origin.lon,
+                to_lat=src_station.lat, to_lon=src_station.lon,
+                distance_m=walk_in.distance_m,
+                duration_seconds=walk_in.duration_seconds,
+                geometry=walk_in.geometry,
+                source=walk_in.source,
+            )
+            walk_out = WalkLeg(
+                from_label=dst_station.station_name,
+                to_label=destination.label,
+                from_lat=dst_station.lat, from_lon=dst_station.lon,
+                to_lat=destination.lat, to_lon=destination.lon,
+                distance_m=walk_out.distance_m,
+                duration_seconds=walk_out.duration_seconds,
+                geometry=walk_out.geometry,
+                source=walk_out.source,
+            )
+
+            # Dijkstra entre les deux stations
+            try:
+                metro_options = shortest_path_options_by_name(
+                    graph,
+                    src_station.station_name,
+                    dst_station.station_name,
+                    max_options=MAX_METRO_OPTIONS,
+                )
+            except Exception as exc:
+                print(f"[ADDRESS ROUTING] Dijkstra échoué {src_station.station_name}"
+                      f" → {dst_station.station_name} : {exc}")
+                continue
+
+            if not metro_options:
+                continue
+
+            for _, path in metro_options:
+                path_key = tuple(path)
+                if path_key in seen_paths:
+                    continue
+                seen_paths.add(path_key)
+
+                # Simulation temporelle du trajet métro
+                journey = simulator.simulate(
+                    path,
+                    metro_departure,
+                    source_name=src_station.station_name,
+                    target_name=dst_station.station_name,
+                )
+
+                # Injecter les legs de marche dans le SimulatedJourney
+                walk_in_leg  = _walk_leg_to_simulated(walk_in, departure_time)
+                walk_out_leg = _walk_leg_to_simulated(walk_out, journey.arrival_time)
+                journey.legs = [walk_in_leg] + journey.legs + [walk_out_leg]
+
+                opt = AddressRouteOption(
+                    option_index=len(options),
+                    origin=origin,
+                    destination=destination,
+                    walk_to_first=walk_in,
+                    journey=journey,
+                    walk_from_last=walk_out,
+                )
+                options.append(opt)
+
+                if len(options) >= max_options + 1:  # +1 pour l'option à pied éventuelle
+                    break
+
+            if len(options) >= max_options + 1:
+                break
+
+        if len(options) >= max_options + 1:
+            break
+
+    # --- 5. Trier par durée totale et renuméroter ---
+    options.sort(key=lambda o: o.total_seconds)
+    for i, opt in enumerate(options):
+        opt.option_index = i
+
+    print(f"[ADDRESS ROUTING] {len(options)} option(s) calculée(s)")
+    return options[:max_options]
