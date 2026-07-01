@@ -22,6 +22,8 @@ from graph_builder import find_line_intersections, get_route_short_name
 import prim_cache
 from realtime_api import fetch_realtime_departures
 from route_service import build_route_options_response, build_route_response, refresh_route
+from address_routing_service import compute_address_route, AddressRouteOption
+from geocoding_service import geocode
 from schemas import (
     ConnectivityResponse,
     EdgeOut,
@@ -29,11 +31,14 @@ from schemas import (
     RouteOptionsResponse,
     RouteResponse,
     StationNodeOut,
-    TrafficReportOut,
+    AddressRouteResponse,
+    AddressRouteOptionOut,
+    GeocodeResponse,
+    SimulatedLegOut,
+    WalkLegOut,
+    SimulatedJourneySummaryOut,
 )
 from temporal_routing import warmup_schedule_index
-import traffic_service
-
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +75,7 @@ app = FastAPI(title="Paris Go", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://192.168.1.95:5173"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -170,19 +175,6 @@ def get_realtime_departures(
 ) -> list[RealtimeDepartureOut]:
     departures = fetch_realtime_departures(stop_id, line_id=line_id, debug=False)
     return [RealtimeDepartureOut(**d) for d in departures]
-
-
-@app.get(
-    "/api/traffic/reports",
-    responses={503: {"description": "Graphe métro non initialisé"}},
-)
-def get_traffic_reports() -> list[TrafficReportOut]:
-    graph_data = getattr(app.state, "graph_data", None)
-    if graph_data is None:
-        raise HTTPException(status_code=503, detail="Données GTFS non chargées")
-    reports = traffic_service.get_traffic_reports(graph_data)
-    return [TrafficReportOut(**r) for r in reports]
-
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +320,155 @@ def get_realtime_status() -> dict:
 # ---------------------------------------------------------------------------
 # Point d'entrée script (debug local)
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Géocodage
+# ---------------------------------------------------------------------------
+
+@app.get(
+    "/api/geocode",
+    summary="Géocode une adresse en coordonnées lat/lon",
+)
+def geocode_address(
+    address: Annotated[str, Query(description="Adresse à géocoder")],
+) -> GeocodeResponse:
+    """
+    Transforme une adresse textuelle en coordonnées géographiques.
+    Utilise l'API Adresse du gouvernement français + Nominatim en fallback.
+    """
+    result = geocode(address)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"Adresse introuvable : {address}")
+    return GeocodeResponse(
+        address=address,
+        label=result.label,
+        lat=result.lat,
+        lon=result.lon,
+        city=result.city,
+        postcode=result.postcode,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Itinéraire depuis/vers une adresse libre
+# ---------------------------------------------------------------------------
+
+def _serialize_address_option(opt: AddressRouteOption) -> AddressRouteOptionOut:
+    """Convertit un AddressRouteOption en schéma Pydantic."""
+    from walking_service import WalkLeg
+
+    def walk_to_out(w: WalkLeg | None) -> WalkLegOut | None:
+        if w is None:
+            return None
+        return WalkLegOut(
+            from_label=w.from_label,
+            to_label=w.to_label,
+            from_lat=w.from_lat, from_lon=w.from_lon,
+            to_lat=w.to_lat,     to_lon=w.to_lon,
+            distance_m=w.distance_m,
+            duration_seconds=w.duration_seconds,
+            geometry=w.geometry,
+            source=w.source,
+        )
+
+    # Sérialiser les legs du journey (déjà enrichis des legs de marche)
+    legs_out: list[SimulatedLegOut] = []
+    if opt.journey:
+        for leg in opt.journey.legs:
+            legs_out.append(SimulatedLegOut(
+                line_id=leg.line_id,
+                line_name=leg.line_name,
+                stop_id_from=leg.stop_id_from,
+                stop_id_to=leg.stop_id_to,
+                station_from=leg.station_from,
+                station_to=leg.station_to,
+                edge_type=leg.edge_type,
+                direction=leg.direction,
+                departure_time=leg.departure_time.isoformat(),
+                arrival_time=leg.arrival_time.isoformat(),
+                wait_seconds=leg.wait_seconds,
+                travel_seconds=leg.travel_seconds,
+                intermediate_stations=leg.intermediate_stations,
+                realtime_source=leg.realtime_source,
+            ))
+
+    return AddressRouteOptionOut(
+        option_index=opt.option_index,
+        total_seconds=opt.total_seconds,
+        walk_to_seconds=opt.walk_to_seconds,
+        metro_seconds=opt.metro_seconds,
+        walk_from_seconds=opt.walk_from_seconds,
+        is_walk_only=opt.is_walk_only,
+        origin_label=opt.origin.label,
+        origin_lat=opt.origin.lat,
+        origin_lon=opt.origin.lon,
+        destination_label=opt.destination.label,
+        destination_lat=opt.destination.lat,
+        destination_lon=opt.destination.lon,
+        departure_time=opt.departure_time.isoformat(),
+        arrival_time=opt.arrival_time.isoformat(),
+        walk_to_first=walk_to_out(opt.walk_to_first),
+        legs=legs_out,
+        walk_from_last=walk_to_out(opt.walk_from_last),
+        distance_walk_m=opt.distance_walk_m,
+        realtime_source=opt.realtime_source,
+    )
+
+
+@app.get(
+    "/api/route/address",
+    responses={
+        400: {"description": "Format departure_time invalide"},
+        404: {"description": "Adresse introuvable ou aucun itinéraire trouvé"},
+        503: {"description": "Graphe métro non initialisé"},
+    },
+    summary="Calcule un itinéraire depuis/vers des adresses libres",
+)
+def get_route_from_address(
+    origin: Annotated[str, Query(description="Adresse de départ (ex: 15 rue de Rivoli Paris)")],
+    destination: Annotated[str, Query(description="Adresse d'arrivée")],
+    max_options: Annotated[int, Query(ge=1, le=5)] = 5,
+    departure_time: Annotated[
+        str | None,
+        Query(description="Heure de départ ISO 8601 (défaut : maintenant)"),
+    ] = None,
+) -> AddressRouteResponse:
+    """
+    Calcule les meilleures options d'itinéraire entre deux adresses.
+
+    Pour chaque option :
+      - Géocode les adresses
+      - Trouve les stations de métro proches
+      - Calcule le trajet à pied vers/depuis les stations
+      - Applique Dijkstra + simulation temporelle PRIM/GTFS
+      - Ajoute une option 100% à pied si la distance le permet
+    """
+    graph      = _ensure_graph()
+    graph_data = getattr(app.state, "graph_data", None)
+    dep_dt     = _parse_departure_time(departure_time)
+
+    options = compute_address_route(
+        origin_address=origin,
+        destination_address=destination,
+        departure_time=dep_dt,
+        graph=graph,
+        graph_data=graph_data or {},
+        max_options=max_options,
+    )
+
+    if not options:
+        raise HTTPException(
+            status_code=404,
+            detail="Aucun itinéraire trouvé. Vérifiez les adresses ou élargissez le rayon de recherche.",
+        )
+
+    return AddressRouteResponse(
+        origin_address=origin,
+        destination_address=destination,
+        options=[_serialize_address_option(o) for o in options],
+    )
+
 
 if __name__ == "__main__":
     print("=== Chargement du réseau métro ===\n")

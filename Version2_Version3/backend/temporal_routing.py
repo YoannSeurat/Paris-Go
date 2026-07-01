@@ -557,6 +557,67 @@ def _select_leg_for_service_date(
 
     return None
 
+def _find_next_scheduled_departures_impl(
+    graph_data: dict,
+    from_stop_id: str,
+    to_stop_id: str,
+    route_id: str,
+    current_time: datetime,
+    direction_id: int | None = None,
+    limit: int = 5,
+) -> list[dict]:
+
+    schedule_index = _build_segment_schedule_index(graph_data)
+
+    candidates = schedule_index.get(
+        (str(from_stop_id), str(to_stop_id), str(route_id)),
+        [],
+    )
+
+    if not candidates:
+        return []
+
+    if direction_id is not None:
+        candidates = [
+            c for c in candidates
+            if c["direction_id"] == direction_id
+        ]
+
+    if not candidates:
+        return []
+
+    departures = []
+
+    search_dates = [
+        current_time.date() + timedelta(days=i)
+        for i in range(4)
+    ]
+
+    for service_date in search_dates:
+
+        current = current_time
+
+        while len(departures) < limit:
+
+            leg = _select_leg_for_service_date(
+                graph_data,
+                candidates,
+                service_date,
+                current,
+            )
+
+            if leg is None:
+                break
+
+            departures.append(leg)
+
+            current = leg["departure_time"] + timedelta(seconds=1)
+
+        if len(departures) >= limit:
+            break
+
+    return departures
+
 
 def _find_next_scheduled_leg(
     graph_data: dict,

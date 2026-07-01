@@ -159,30 +159,69 @@ class ConnectivityResponse(BaseModel):
     node_count:   int
     edge_count:   int
 
+# ---------------------------------------------------------------------------
+# Trajet à pied
+# ---------------------------------------------------------------------------
+
+class WalkLegOut(BaseModel):
+    """Un segment de marche à pied entre deux points."""
+    from_label:       str
+    to_label:         str
+    from_lat:         float
+    from_lon:         float
+    to_lat:           float
+    to_lon:           float
+    distance_m:       float
+    duration_seconds: int
+    geometry:         list[tuple[float, float]] = []
+    source:           str = "haversine"   # "haversine" | "osrm"
+
 
 # ---------------------------------------------------------------------------
-# Info Trafic et Perturbations
+# Itinéraire depuis/vers une adresse
 # ---------------------------------------------------------------------------
 
-class TrafficSeverityOut(BaseModel):
-    name: str
-    effect: str
-    color: str
-    priority: int
+class AddressRouteOptionOut(BaseModel):
+    """Un itinéraire complet depuis une adresse : marche + métro + marche."""
+    option_index:       int
+    total_seconds:      int
+    walk_to_seconds:    int
+    metro_seconds:      int
+    walk_from_seconds:  int
+    is_walk_only:       bool
+
+    # Adresses géocodées
+    origin_label:       str
+    origin_lat:         float
+    origin_lon:         float
+    destination_label:  str
+    destination_lat:    float
+    destination_lon:    float
+
+    # Horaires
+    departure_time:     str   # ISO 8601
+    arrival_time:       str   # ISO 8601
+
+    # Segments
+    walk_to_first:      WalkLegOut | None = None
+    legs:               list[SimulatedLegOut] = []
+    walk_from_last:     WalkLegOut | None = None
+
+    # Impact
+    distance_walk_m:    float = 0.0
+    realtime_source:    str = "STATIC"
 
 
-class TrafficImpactedObjectOut(BaseModel):
-    id: str
-    name: str
-    type: str  # "line" | "stop_area" | "stop_point"
+class AddressRouteResponse(BaseModel):
+    origin_address:      str
+    destination_address: str
+    options:             list[AddressRouteOptionOut]
 
 
-class TrafficReportOut(BaseModel):
-    id: str
-    status: str
-    cause: str
-    severity: TrafficSeverityOut
-    title: str
-    detail: str
-    impacted_objects: list[TrafficImpactedObjectOut]
-    updated_at: str
+class GeocodeResponse(BaseModel):
+    address:  str
+    label:    str
+    lat:      float
+    lon:      float
+    city:     str = ""
+    postcode: str = ""

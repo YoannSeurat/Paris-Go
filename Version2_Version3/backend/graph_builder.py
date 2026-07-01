@@ -845,3 +845,56 @@ def find_line_intersections(graph: nx.Graph) -> dict:
                 intersections[key].append(name_a)
 
     return dict(intersections)
+
+def find_nodes_by_station_name(graph: nx.Graph, name: str) -> list[str]:
+    """Retourne tous les node_ids dont le nom de station correspond (insensible à la casse)."""
+    name_lower = name.lower()
+    return [
+        node_id
+        for node_id, data in graph.nodes(data=True)
+        if data.get("station_name", "").lower() == name_lower
+    ]
+
+
+def find_nearest_station_nodes(
+    lat: float,
+    lon: float,
+    graph: nx.Graph,
+    n: int = 5,
+    radius_km: float = 1.5,
+) -> list[tuple[str, float]]:
+    """
+    Retourne les N node_ids les plus proches de (lat, lon),
+    triés par distance haversine croissante.
+
+    Utilisé par address_routing_service pour trouver les stations
+    d'entrée/sortie candidates sans avoir à importer walking_service.
+
+    :returns: liste de (node_id, distance_m)
+    """
+    import math
+
+    def haversine(lat1, lon1, lat2, lon2):
+        R = 6_371_000
+        phi1, phi2 = math.radians(lat1), math.radians(lat2)
+        dp = math.radians(lat2 - lat1)
+        dl = math.radians(lon2 - lon1)
+        a = math.sin(dp / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dl / 2) ** 2
+        return R * 2 * math.asin(math.sqrt(a))
+
+    radius_m = radius_km * 1000
+    results: list[tuple[str, float]] = []
+
+    for node_id, data in graph.nodes(data=True):
+        node_lat = data.get("lat")
+        node_lon = data.get("lon")
+        if not node_lat or not node_lon:
+            continue
+        if abs(node_lat) < 0.001 and abs(node_lon) < 0.001:
+            continue
+        dist = haversine(lat, lon, node_lat, node_lon)
+        if dist <= radius_m:
+            results.append((node_id, dist))
+
+    results.sort(key=lambda x: x[1])
+    return results[:n]

@@ -32,9 +32,10 @@ import prim_cache as _cache
 from prim_cache import SOURCE_STATIC, SOURCE_GTFS, SOURCE_PRIM, SOURCE_MIXED
 from temporal_routing import (
     JourneyLeg,
-    _find_next_scheduled_leg_impl,
+    _find_next_scheduled_departures_impl,
     estimate_transfer_time,
 )
+DISPLAY_DEPARTURES = 5
 
 
 # ---------------------------------------------------------------------------
@@ -361,13 +362,20 @@ class JourneySimulator:
         else:
             # --- Tentative 2 : index GTFS avec filtre direction_id ---
             stop_next = str(self._graph.nodes[first_v].get("stop_id", ""))
-            scheduled = _find_next_scheduled_leg_impl(
+            scheduled_departures = _find_next_scheduled_departures_impl(
                 self._graph_data,
                 stop_from,
                 stop_next,
                 route_id,
                 current_time,
-                direction_id=direction_id_filter,
+                direction_id_filter,
+                limit=5,
+            )
+
+            scheduled = (
+                scheduled_departures[0]
+                if scheduled_departures
+                else None
             )
 
             if scheduled is not None:
@@ -381,6 +389,24 @@ class JourneySimulator:
                 departure_dt = current_time
                 arrival_dt   = current_time + timedelta(seconds=static_seconds)
                 used_src     = SOURCE_STATIC
+                scheduled_departures = []
+
+            # Convertir les departures GTFS en format compatible PRIM
+            # pour les afficher dans le frontend avec les departures PRIM
+            gtfs_departures = [
+                {
+                    "expected": leg["departure_time"].isoformat(),
+                    "aimed": leg["departure_time"].isoformat(),
+                    "destination": direction,
+                    "line": line_name,
+                }
+                for leg in scheduled_departures
+            ]
+
+            rt_departures = self._merge_departures(
+                rt_departures,
+                gtfs_departures,
+            )
 
         leg = SimulatedLeg(
             line_id=route_id,
@@ -578,3 +604,31 @@ class JourneySimulator:
                 valid.append(dep)
 
         return valid
+    
+    @staticmethod
+    def _merge_departures(
+        realtime: list[dict],
+        scheduled: list[dict],
+        limit: int = DISPLAY_DEPARTURES,
+    ) -> list[dict]:
+
+        merged = realtime.copy()
+
+        existing = {
+            dep.get("expected") or dep.get("aimed")
+            for dep in realtime
+        }
+
+        for dep in scheduled:
+
+            key = dep.get("expected") or dep.get("aimed")
+
+            if key not in existing:
+                merged.append(dep)
+                existing.add(key)
+
+        merged.sort(
+            key=lambda d: d.get("expected") or d.get("aimed")
+        )
+
+        return merged[:limit]
