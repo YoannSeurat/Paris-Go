@@ -422,7 +422,7 @@ class JourneySimulator:
             wait_seconds=wait_seconds,
             travel_seconds=static_seconds,
             intermediate_stations=intermediate,
-            realtime_departures=rt_departures[:5],   # max 3 pour le frontend
+            realtime_departures=rt_departures[:5],   # max 5 pour le frontend
             realtime_source=used_src,
         )
 

@@ -176,6 +176,30 @@ class WalkLegOut(BaseModel):
     geometry:         list[tuple[float, float]] = []
     source:           str = "haversine"   # "haversine" | "osrm"
 
+# ---------------------------------------------------------------------------
+# Info Trafic et Perturbations
+# ---------------------------------------------------------------------------
+
+class TrafficSeverityOut(BaseModel):
+    name: str
+    effect: str
+    color: str
+    priority: int
+
+class TrafficImpactedObjectOut(BaseModel):
+    id: str
+    name: str
+    type: str  # "line" | "stop_area" | "stop_point"
+    
+class TrafficReportOut(BaseModel):
+    id: str
+    status: str
+    cause: str
+    severity: TrafficSeverityOut
+    title: str
+    detail: str
+    impacted_objects: list[TrafficImpactedObjectOut]
+    updated_at: str
 
 # ---------------------------------------------------------------------------
 # Itinéraire depuis/vers une adresse
