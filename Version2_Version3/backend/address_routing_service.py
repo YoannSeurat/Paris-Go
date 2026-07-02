@@ -33,6 +33,10 @@ from walking_service import (
     haversine_m,
 )
 from prim_cache import SOURCE_STATIC, SOURCE_GTFS, SOURCE_PRIM, SOURCE_MIXED
+from temporal_routing import (
+    METRO_CO2E_G_PER_PASSENGER_KM,
+    compute_route_distance_km,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +88,9 @@ class AddressRouteOption:
             (walk_from_last.distance_m if walk_from_last else 0)
         )
         self.realtime_source      = journey.realtime_source if journey else SOURCE_STATIC
+
+        self.distance_km          = 0.0
+        self.co2e_g               = 0.0
 
         # Heure de départ et d'arrivée finales
         if journey:
@@ -172,7 +179,7 @@ def compute_address_route(
             to_label=destination.label,
             use_osrm=use_osrm,
         )
-        options.append(AddressRouteOption(
+        opt_walk = AddressRouteOption(
             option_index=0,
             origin=origin,
             destination=destination,
@@ -180,7 +187,10 @@ def compute_address_route(
             journey=None,
             walk_from_last=None,
             is_walk_only=True,
-        ))
+        )
+        opt_walk.distance_km = round(walk_only.distance_m / 1000.0, 2)
+        opt_walk.co2e_g = 0.0
+        options.append(opt_walk)
         print(f"[ADDRESS ROUTING] Option à pied : {walk_only.duration_seconds // 60} min, {walk_only.distance_m:.0f} m")
 
     # --- 3. Stations proches de chaque point ---
@@ -292,6 +302,9 @@ def compute_address_route(
                     journey=journey,
                     walk_from_last=walk_out,
                 )
+                metro_dist = compute_route_distance_km(graph, path)
+                opt.distance_km = round(metro_dist + (opt.distance_walk_m / 1000.0), 2)
+                opt.co2e_g = round(metro_dist * METRO_CO2E_G_PER_PASSENGER_KM, 1)
                 options.append(opt)
 
                 if len(options) >= max_options + 1:  # +1 pour l'option à pied éventuelle

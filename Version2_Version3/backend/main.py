@@ -23,7 +23,7 @@ import prim_cache
 from realtime_api import fetch_realtime_departures
 from route_service import build_route_options_response, build_route_response, refresh_route
 from address_routing_service import compute_address_route, AddressRouteOption
-from geocoding_service import geocode
+from geocoding_service import geocode, autocomplete, reverse_geocode
 from schemas import (
     ConnectivityResponse,
     EdgeOut,
@@ -35,6 +35,7 @@ from schemas import (
     AddressRouteResponse,
     AddressRouteOptionOut,
     GeocodeResponse,
+    AutocompleteResponse,
     SimulatedLegOut,
     WalkLegOut,
     SimulatedJourneySummaryOut,
@@ -364,6 +365,57 @@ def geocode_address(
     )
 
 
+@app.get(
+    "/api/geocode/autocomplete",
+    summary="Suggestions d'adresses pour l'autocomplétion",
+)
+def autocomplete_address(
+    q: Annotated[str, Query(description="Texte recherché pour l'autocomplétion")],
+    limit: Annotated[int, Query(ge=1, le=15, description="Nombre maximum de suggestions")] = 5,
+) -> list[AutocompleteResponse]:
+    """
+    Retourne des suggestions d'adresses à partir d'un texte de recherche.
+    Utilise l'API Adresse gouv.fr (BAN) avec un fallback Nominatim.
+    """
+    results = autocomplete(q, limit=limit)
+    return [
+        AutocompleteResponse(
+            label=r.label,
+            lat=r.lat,
+            lon=r.lon,
+            city=r.city,
+            postcode=r.postcode,
+        )
+        for r in results
+    ]
+
+
+@app.get(
+    "/api/geocode/reverse",
+    summary="Géocodage inverse (coords -> adresse)",
+)
+def reverse_geocode_endpoint(
+    lat: float = Query(..., description="Latitude"),
+    lon: float = Query(..., description="Longitude"),
+) -> GeocodeResponse:
+    """
+    Traduit des coordonnées GPS en adresse postale.
+    """
+    result = reverse_geocode(lat, lon)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Adresse introuvable pour ces coordonnées")
+    return GeocodeResponse(
+        address=f"{lat},{lon}",
+        label=result.label,
+        lat=result.lat,
+        lon=result.lon,
+        city=result.city,
+        postcode=result.postcode,
+    )
+
+
+
+
 # ---------------------------------------------------------------------------
 # Itinéraire depuis/vers une adresse libre
 # ---------------------------------------------------------------------------
@@ -426,6 +478,8 @@ def _serialize_address_option(opt: AddressRouteOption) -> AddressRouteOptionOut:
         legs=legs_out,
         walk_from_last=walk_to_out(opt.walk_from_last),
         distance_walk_m=opt.distance_walk_m,
+        distance_km=opt.distance_km,
+        co2e_g=opt.co2e_g,
         realtime_source=opt.realtime_source,
     )
 

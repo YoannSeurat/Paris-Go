@@ -233,6 +233,8 @@ class AddressRouteOptionOut(BaseModel):
 
     # Impact
     distance_walk_m:    float = 0.0
+    distance_km:        float = 0.0
+    co2e_g:             float = 0.0
     realtime_source:    str = "STATIC"
 
 
@@ -249,3 +251,12 @@ class GeocodeResponse(BaseModel):
     lon:      float
     city:     str = ""
     postcode: str = ""
+
+
+class AutocompleteResponse(BaseModel):
+    label:    str
+    lat:      float
+    lon:      float
+    city:     str = ""
+    postcode: str = ""
+

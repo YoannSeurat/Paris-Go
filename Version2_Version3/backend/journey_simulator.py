@@ -422,7 +422,7 @@ class JourneySimulator:
             stop_id_to=stop_to,
             station_from=station_from,
             station_to=station_to,
-            edge_type="travel" if used_src != SOURCE_STATIC else "walk",
+            edge_type="travel",
             direction=direction,
             departure_time=departure_dt,
             arrival_time=arrival_dt,
