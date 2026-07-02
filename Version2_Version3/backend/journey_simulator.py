@@ -321,11 +321,11 @@ class JourneySimulator:
         penultimate_v = edges[-1][0]   # avant-dernier nœud du segment = u de la dernière arête
         direction = _find_terminus(self._graph, last_v, penultimate_v, route_id) or ""
 
-        # direction_id oriente pour le filtre GTFS (0 ou 1).
-        oriented_dir = first_edge.get(f"direction_id_{first_u}_{first_v}")
-        if oriented_dir is None:
-            oriented_dir = first_edge.get("direction_id")
-        direction_id_filter = int(oriented_dir) if oriented_dir is not None else None
+        # direction_id : sur DiGraph, l'arc first_u→first_v porte directement
+        # le bon direction_id pour le filtre GTFS (0 ou 1).
+        direction_id_filter = first_edge.get("direction_id")
+        if direction_id_filter is not None:
+            direction_id_filter = int(direction_id_filter)
 
         # Temps de trajet statique total du segment
         static_seconds = sum(int(e.get("weight", 0)) for _, _, e in edges)
@@ -499,36 +499,11 @@ class JourneySimulator:
 
     def _get_direction(self, u: str, v: str, edge: dict) -> str:
         """
-        Recupere la destination affichee pour une arete orientee u->v.
+        Recupere la destination affichee pour un arc orienté u→v.
 
-        graph_builder stocke les destinations de deux facons :
-          - destination_{node_u}_{node_v} : cle orientee, mais node_u et node_v
-            sont dans l ordre canonique min/max, pas l ordre du chemin parcouru.
-            Si on parcourt v->u (sens inverse), la cle ne matche pas.
-          - destination_dir{direction_id} : independant de l ordre des noeuds,
-            fiable des qu on connait le direction_id oriente du chemin.
-
-        Strategie :
-          1. Lire direction_id_{u}_{v} (oriente depuis le chemin).
-          2. Si trouve -> lire destination_dir{direction_id} -> fiable.
-          3. Sinon essayer destination_{u}_{v} direct.
-          4. Sinon fallback sur destination (sens majoritaire, peut etre faux).
+        DiGraph : l'arc porte directement les bons attributs pour le sens
+        de circulation. Lecture directe de edge.get("destination").
         """
-        # Etape 1 : recuperer le direction_id oriente u->v
-        dir_id = edge.get(f"direction_id_{u}_{v}")
-
-        # Etape 2 : si on a le direction_id -> lire la destination correspondante
-        if dir_id is not None:
-            dest = edge.get(f"destination_dir{int(dir_id)}")
-            if dest:
-                return str(dest)
-
-        # Etape 3 : cle directe (fonctionne si u < v alphabetiquement)
-        dest = edge.get(f"destination_{u}_{v}")
-        if dest:
-            return str(dest)
-
-        # Etape 4 : fallback - peut retourner le mauvais sens sur les lignes a branches
         return str(edge.get("destination") or "")
 
     @staticmethod

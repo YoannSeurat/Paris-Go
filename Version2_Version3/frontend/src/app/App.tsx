@@ -1521,7 +1521,7 @@ function NetworkPanel({ info, loading, onRefresh }: { info: NetworkInfo | null; 
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Réseau</span>
+        <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Statistiques</span>
         <button onClick={onRefresh} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors p-2.5 md:p-1">
           <RefreshCw className={`w-4 h-4 md:w-3.5 md:h-3.5 ${loading ? "animate-spin" : ""}`} />
         </button>
@@ -2349,7 +2349,7 @@ export default function App() {
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b shrink-0 border-slate-200 dark:border-white/8">
           <div className="flex items-center gap-2.5">
-            <img src="/logo.png" alt="Paris'Go Logo" className="w-32" />
+            {isDarkMode ? (<img src="/logo_dark.png" alt="Paris'Go Logo" className="w-32" />) : (<img src="/logo.png" alt="Paris'Go Logo" className="w-32" />)}
           </div>
           <div className="flex items-center gap-0.5">
             <button onClick={() => setSidebarView("search")}
@@ -2381,7 +2381,7 @@ export default function App() {
               {!options && (
                 <div className="space-y-1 pb-1">
                   <p className="text-s text-slate-500 dark:text-slate-400 leading-normal">
-                    SLOGAN A METTRE ICI
+                    Paris'Go, Go, Go !
                   </p>
                 </div>
               )}

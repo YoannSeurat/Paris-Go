@@ -729,7 +729,7 @@ def _search_temporal_path_from_source(
         if current_node in target_nodes:
             return _reconstruct_temporal_path(current_node, departure_time, previous_nodes, previous_legs)
 
-        for neighbor in graph.neighbors(current_node):
+        for neighbor in graph.successors(current_node):
             arrival_time, leg = _build_temporal_transition(graph, graph_data, current_node, neighbor, current_time)
 
             if arrival_time >= arrival_times.get(neighbor, datetime.max.replace(tzinfo=timezone.utc)):
@@ -772,13 +772,11 @@ def _build_temporal_transition(
     to_data = graph.nodes[neighbor]
     route_id = str(edge_data.get("route_id") or from_data.get("route_id") or "")
 
-    # Lire le direction_id orienté (current_node -> neighbor) stocké par graph_builder.
-    # Permet de n'accepter que les trains allant dans le bon sens sur les lignes
-    # a branches (ex: ligne 7 Villejuif vs Mairie d'Ivry).
-    oriented_dir = edge_data.get(f"direction_id_{current_node}_{neighbor}")
-    if oriented_dir is None:
-        oriented_dir = edge_data.get("direction_id")
-    direction_id_filter = int(oriented_dir) if oriented_dir is not None else None
+    # DiGraph : l'arc current_node→neighbor porte directement le bon direction_id.
+    # Plus besoin de la clé orientée direction_id_{current_node}_{neighbor}.
+    direction_id_filter = edge_data.get("direction_id")
+    if direction_id_filter is not None:
+        direction_id_filter = int(direction_id_filter)
 
     scheduled_leg = _find_next_scheduled_leg_impl(
         graph_data,
@@ -912,14 +910,11 @@ def evaluate_temporal_path(
         # Temps de trajet total du segment = somme des poids des aretes
         static_travel_seconds = sum(int(e.get("weight", 0)) for _, _, e in segment)
 
-        # Lire le direction_id oriente depuis la premiere arete du segment.
-        # graph_builder stocke "direction_id_{u}_{v}" pour chaque sens.
-        # Sans ce filtre, on accepte des trains allant vers le mauvais terminus
-        # sur les lignes a branches (ligne 7, 13, 3B, 7B...).
-        oriented_dir = first_edge.get(f"direction_id_{first_node}_{second_node}")
-        if oriented_dir is None:
-            oriented_dir = first_edge.get("direction_id")
-        direction_id_filter = int(oriented_dir) if oriented_dir is not None else None
+        # DiGraph : l'arc first_node→second_node porte directement le bon direction_id.
+        # Plus besoin de la clé orientée direction_id_{first_node}_{second_node}.
+        direction_id_filter = first_edge.get("direction_id")
+        if direction_id_filter is not None:
+            direction_id_filter = int(direction_id_filter)
 
         # Chercher le premier train disponible dans le bon sens
         scheduled = _find_next_scheduled_leg_impl(
