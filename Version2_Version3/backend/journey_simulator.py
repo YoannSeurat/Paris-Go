@@ -23,6 +23,9 @@ Architecture :
     prim_cache            route_service → API response
 """
 
+# Accessoirement, tous les terminus sont fixés SAUF SPECIFIQUEMENT sur la 13 quand on va de la branche Saint-Denis et on s'arrête exactement à La Fourche, et sur la 7 quand on va de la branche Villejuif et on s'arrête exactement à Maison Blanche.
+# Dans ces deux cas, le problème ne fonctionne que dans cette direction spécifiquement. Si on s'essaie dans l'autre direction (ex. Maison Blanche à Villejuif Léo Lagrange) le terminus s'affiche correctement.
+
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
