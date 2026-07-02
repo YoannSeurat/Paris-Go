@@ -26,6 +26,7 @@ class RealtimeDepartureOut(BaseModel):
     destination: str
     expected: str
     aimed: str
+    source: str = "STATIC"
 
 
 # ---------------------------------------------------------------------------

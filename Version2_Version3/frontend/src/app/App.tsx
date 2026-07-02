@@ -95,6 +95,7 @@ interface RealtimeDeparture {
   time: string;
   delay_minutes: number;
   platform?: string;
+  source?: string;
 }
 
 interface BackendLeg {
@@ -111,7 +112,7 @@ interface BackendLeg {
   wait_seconds: number;
   travel_seconds: number;
   intermediate_stations: string[];
-  realtime_departures: { line: string; destination: string; expected: string; aimed: string }[];
+  realtime_departures: { line: string; destination: string; expected: string; aimed: string; source?: string }[];
   realtime_source: string;
 }
 
@@ -299,7 +300,12 @@ function parseRealtimeDeparture(dep: any): RealtimeDeparture {
   } catch {
     timeStr = "--:--";
   }
-  return { destination: dep.destination || "", time: timeStr, delay_minutes: delayMinutes };
+  return {
+    destination: dep.destination || "",
+    time: timeStr,
+    delay_minutes: delayMinutes,
+    source: dep.source,
+  };
 }
 
 function formatIsoToTime(isoStr?: string): string | undefined {
@@ -718,16 +724,31 @@ interface MapProps {
   isDarkMode?: boolean;
   addressResult?: AddressRouteResponse | null;
   isMobile?: boolean;
+  focusedStation?: Station | null;
 }
 
-function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkMode, isMobile }: MapProps) {
+function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkMode, isMobile, focusedStation }: MapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const networkLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const initializedRef = useRef(false);
   const [mapReady, setMapReady] = useState(false);
+  const [currentZoom, setCurrentZoom] = useState(14);
   const lastRouteSignatureRef = useRef<string>("");
+  const hasCenteredRef = useRef(false);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const handleZoom = () => {
+      setCurrentZoom(map.getZoom());
+    };
+    map.on("zoomend", handleZoom);
+    return () => {
+      map.off("zoomend", handleZoom);
+    };
+  }, [mapReady]);
 
   const stationById = useMemo(
     () => Object.fromEntries(rawStations.filter(s => s && s.id).map(s => [s.id, s])),
@@ -807,7 +828,12 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
       const color = isTransfer
         ? (isDarkMode ? "#475569" : "#94a3b8")
         : getLineBg(e.line);
-      const weight = isTransfer ? 1.8 : 3;
+
+      // Calcul dynamique de l'épaisseur de ligne selon le niveau de zoom
+      const weight = isTransfer
+        ? Math.max(0.8, (currentZoom - 10) * 0.5)
+        : Math.max(1.2, (currentZoom - 10) * 0.9);
+
       const opacity = 0.75;
       const dashArray = isTransfer ? "3, 3" : undefined;
       L.polyline([[s.lat, s.lon], [t.lat, t.lon]], { color, weight, opacity, dashArray }).addTo(netLayer);
@@ -816,22 +842,37 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     const validStations = stations.filter(s => s && s.lat && s.lon && Math.abs(s.lat) > 0.001);
     validStations.forEach(s => {
       const color = s.lines?.[0] ? getLineBg(s.lines[0]) : "#64748b";
+
+      // Calcul dynamique du rayon et de la bordure du marqueur station
+      const radius = Math.max(1.8, currentZoom - 9.5);
+      const markerStroke = Math.max(1, currentZoom - 12);
+
       const marker = L.circleMarker([s.lat, s.lon], {
-        radius: 4.5,
+        radius: radius,
         fillColor: isDarkMode ? "#12151e" : "#ffffff",
         color: color,
-        weight: 2,
+        weight: markerStroke,
         fillOpacity: 1,
       });
       if (!isMobile) {
-        const tooltipText = s.wheelchair_boarding === 1
-          ? `${s.name} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
-          : s.name;
-        marker.bindTooltip(tooltipText, { permanent: false, direction: "top", offset: [0, -4], className: "custom-tooltip" });
+        const sortedLines = [...(s.lines ?? [])].sort((a, b) => {
+          const numA = parseInt(a.replace(/\D/g, "")) || 99;
+          const numB = parseInt(b.replace(/\D/g, "")) || 99;
+          return numA - numB || a.localeCompare(b);
+        });
+        const badgesHtml = sortedLines
+          .map(line => renderToStaticMarkup(<LineBadge line={line} size="sm" />))
+          .join(" ");
+        const accessIcon = s.wheelchair_boarding === 1
+          ? renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)
+          : "";
+        const tooltipHtml = `<span style="display:inline-flex;align-items:center;gap:4px;">${badgesHtml}<span style="vertical-align:middle;">${s.name}${accessIcon}</span></span>`;
+        marker.bindTooltip(tooltipHtml, { permanent: false, direction: "top", offset: [0, -4], className: "custom-tooltip" });
       }
       marker.addTo(netLayer);
     });
-    if (validStations.length > 0) {
+    if (validStations.length > 0 && !hasCenteredRef.current) {
+      hasCenteredRef.current = true;
       const paddingTL: L.PointExpression = [20, 20];
       const paddingBR: L.PointExpression = isMobile ? [20, window.innerHeight * 0.45] : [20, 20];
       const bounds = L.latLngBounds(validStations.map(s => [s.lat, s.lon] as L.LatLngTuple));
@@ -846,7 +887,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
       map.setZoom(map.getZoom() + zoom, { animate: false });
       map.panBy([0, panY], { animate: false });
     }
-  }, [mapReady, route, addressResult, stations, edges, stationById, isDarkMode, isMobile]);
+  }, [mapReady, route, addressResult, stations, edges, stationById, isDarkMode, isMobile, currentZoom]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -869,7 +910,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         // Origine
         const isOrigAcc = stationAccessibilityByName[firstOpt.origin_label];
         const dispOrigin = isOrigAcc
-          ? `${firstOpt.origin_label} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+          ? `${firstOpt.origin_label} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
           : firstOpt.origin_label;
         L.marker(
           [firstOpt.origin_lat, firstOpt.origin_lon],
@@ -887,7 +928,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         // Destination
         const isDestAcc = stationAccessibilityByName[firstOpt.destination_label];
         const dispDest = isDestAcc
-          ? `${firstOpt.destination_label} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+          ? `${firstOpt.destination_label} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
           : firstOpt.destination_label;
         L.marker(
           [firstOpt.destination_lat, firstOpt.destination_lon],
@@ -995,7 +1036,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
         const isAcc = stationAccessibilityByName[stopName];
         const displayName = isAcc
-          ? `${stopName} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+          ? `${stopName} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
           : stopName;
 
         L.marker(coords, {
@@ -1032,7 +1073,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     if (originCoords) {
       const isAcc = stationAccessibilityByName[originLabel];
       const displayName = isAcc
-        ? `${originLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+        ? `${originLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
         : originLabel;
       L.marker(originCoords, {
         icon: createPinIcon("#22c55e", isDarkMode),
@@ -1057,7 +1098,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     if (destCoords) {
       const isAcc = stationAccessibilityByName[destLabel];
       const displayName = isAcc
-        ? `${destLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+        ? `${destLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
         : destLabel;
       L.marker(destCoords, {
         icon: createPinIcon("#f97316", isDarkMode),
@@ -1094,6 +1135,16 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     isMobile,
   ]);
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focusedStation || !focusedStation.lat || !focusedStation.lon) return;
+
+    map.flyTo([focusedStation.lat, focusedStation.lon], 16, {
+      animate: true,
+      duration: 1.5
+    });
+  }, [focusedStation]);
+
   return <div ref={containerRef} style={{ width: "100%", height: "100%", background: isDarkMode ? "#0e1118" : "#f1f5f9", minHeight: 0 }} />;
 }
 
@@ -1101,12 +1152,94 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
 function LineBadge({ line, size = "sm" }: { line: string; size?: "sm" | "md" | "lg" }) {
   const { bg, text } = getLineColor(line);
-  const label = lineKey(line).slice(0, 2);
+  const label = lineKey(line);
   const cls = size === "lg" ? "w-8 h-8 text-sm" : size === "md" ? "w-6 h-6 text-xs" : "w-5 h-5 text-[10px]";
   return (
-    <span className={`select-none inline-flex items-center justify-center font-bold rounded font-mono shrink-0 leading-none ${cls}`} style={{ backgroundColor: bg, color: text }}>
+    <span
+      className={`select-none inline-flex items-center justify-center font-bold rounded-full shrink-0 leading-none ${cls}`}
+      style={{
+        backgroundColor: bg,
+        color: text,
+        fontFamily: "'Parisine STD', 'Parisine', 'Helvetica Neue', Arial, sans-serif",
+      }}
+    >
       {label}
     </span>
+  );
+}
+
+// ─── MapStationSearch ──────────────────────────────────────────────────────────
+
+function MapStationSearch({ stations, onSelect }: { stations: Station[]; onSelect: (s: Station) => void }) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  const matches = useMemo(() => {
+    if (!query.trim()) return [];
+    return stations
+      .map(s => ({ station: s, score: getSearchScore(s, query) }))
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map(x => x.station)
+      .slice(0, 5);
+  }, [stations, query]);
+
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, []);
+
+  return (
+    <div ref={ref} className="absolute top-20 md:top-4 left-1/2 -translate-x-1/2 w-[90vw] md:w-96 z-[1000] pointer-events-auto">
+      <div className="flex items-center gap-2 bg-white/95 dark:bg-[#12151e]/95 shadow-lg border border-slate-200/80 dark:border-white/10 rounded-xl px-3 py-2.5 backdrop-blur-md">
+        <Search className="w-4 h-4 text-slate-500 shrink-0" />
+        <input
+          value={query}
+          onChange={e => { setQuery(e.target.value); setOpen(true); }}
+          onFocus={() => setOpen(true)}
+          placeholder="Rechercher une station sur la carte..."
+          className="bg-transparent outline-none text-xs md:text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full"
+        />
+        {query && (
+          <button onClick={() => { setQuery(""); setOpen(false); }} className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+      {open && matches.length > 0 && (
+        <div className="absolute top-full left-0 right-0 mt-1 bg-white/95 dark:bg-[#12151e]/95 border border-slate-200/80 dark:border-white/10 rounded-xl shadow-xl max-h-60 overflow-y-auto z-[1001] divide-y divide-slate-100 dark:divide-white/5 backdrop-blur-md">
+          {matches.map(s => (
+            <button
+              key={s.id}
+              onClick={() => {
+                onSelect(s);
+                setQuery(s.name);
+                setOpen(false);
+              }}
+              className="w-full text-left px-4 py-2.5 text-xs md:text-sm hover:bg-slate-50 dark:hover:bg-white/5 transition-colors flex items-center justify-between cursor-pointer"
+            >
+              <span className="font-medium text-slate-900 dark:text-white flex items-center gap-1.5">
+                {s.name}
+                {s.wheelchair_boarding === 1 && (
+                  <Accessibility className="w-3.5 h-3.5 text-blue-500 dark:text-sky-400 shrink-0" />
+                )}
+              </span>
+              <div className="flex gap-1 shrink-0">
+                {s.lines?.map(l => (
+                  <LineBadge key={l} line={l} size="sm" />
+                ))}
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1277,7 +1410,7 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
               <Navigation2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               <span className="flex-1 truncate station-name-hover">
                 {s.name}
-                {s.wheelchair_boarding === 1 && <Accessibility className="pmr-emoticon hidden text-blue-500" />}
+                {s.wheelchair_boarding === 1 && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
               </span>
               <div className="flex gap-1 shrink-0">
                 {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
@@ -1414,7 +1547,7 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isSt
           {!hideFromStation && (
             <span className="text-sm font-medium text-slate-900 dark:text-white truncate station-name-hover">
               {step.from_station}
-              {isStationAccessible(step.from_station) && <Accessibility className="pmr-emoticon hidden text-blue-500" />}
+              {isStationAccessible(step.from_station) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
             </span>
           )}
         </div>
@@ -1428,13 +1561,22 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isSt
                   Direction {step.destination}
                 </span>
               )}
-              <span className="text-xs text-slate-500 dark:text-slate-400 ml-auto">
-                {step.n_stops} arrêts · {fmtMin(step.duration_minutes)}
-              </span>
-              {(step.stops?.length ?? 0) > 2 && (
-                <button onClick={onToggle} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors p-0.5">
-                  {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              {(step.stops?.length ?? 0) > 2 ? (
+                <button
+                  onClick={onToggle}
+                  className="flex items-center gap-1 shrink-0 ml-auto hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer select-none"
+                >
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {step.n_stops} arrêts · {fmtMin(step.duration_minutes)}
+                  </span>
+                  {expanded ? <ChevronUp className="w-3.5 h-3.5 text-slate-600 dark:text-slate-500" /> : <ChevronDown className="w-3.5 h-3.5 text-slate-600 dark:text-slate-500" />}
                 </button>
+              ) : (
+                <div className="flex items-center gap-1 shrink-0 ml-auto select-none">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {step.n_stops} arrêts · {fmtMin(step.duration_minutes)}
+                  </span>
+                </div>
               )}
             </div>
             {/* Attente au quai */}
@@ -1466,7 +1608,7 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isSt
               <div key={s} className="text-[11px] text-slate-600 dark:text-slate-500 flex items-center gap-1.5 station-name-hover">
                 <div className="w-1 h-1 rounded-full bg-slate-600 shrink-0" />
                 {s}
-                {isStationAccessible(s) && <Accessibility className="pmr-emoticon hidden text-blue-500" />}
+                {isStationAccessible(s) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
               </div>
             ))}
           </div>
@@ -1486,8 +1628,8 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isSt
             <div className="flex gap-1.5 flex-wrap mb-2">
               {departures.slice(0, 3).map((d, i) => (
                 <span key={i} className={`inline-flex items-center gap-0.5 text-[11px] font-mono px-2 py-0.5 rounded border 
-                  ${step.realtime_source === "GTFS"
-                    ? "bg-slate-100 text-slate-600 border-slate-200 dark:bg-white/5 dark:text-slate-400 dark:border-white/10"
+                  ${d.source === "GTFS" || (d.source === undefined && step.realtime_source === "GTFS")
+                    ? "bg-blue-50 text-slate-600 border-blue-200 dark:bg-cyan-950 dark:text-blue-500 dark:border-white/10"
                     : d.delay_minutes > 1
                       ? "bg-rose-50 text-rose-700 border-rose-200/60 dark:bg-rose-950/40 dark:text-rose-400 dark:border-rose-800/30"
                       : "bg-emerald-50 text-emerald-700 border-emerald-200/60 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800/30"
@@ -1504,7 +1646,7 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isSt
             {step.arrival_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.arrival_time}</span>}
             <span className="text-sm font-semibold text-slate-900 dark:text-white truncate station-name-hover">
               {step.to_station}
-              {isStationAccessible(step.to_station) && <Accessibility className="pmr-emoticon hidden text-blue-500" />}
+              {isStationAccessible(step.to_station) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
             </span>
           </div>
         )}
@@ -1878,6 +2020,16 @@ export default function App() {
   const isMobile = useIsMobile();
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(false);
+
+  useEffect(() => {
+    if (isDarkMode) {
+      document.documentElement.classList.add("dark");
+    } else {
+      document.documentElement.classList.remove("dark");
+    }
+  }, [isDarkMode]);
+
+  const [focusedStation, setFocusedStation] = useState<Station | null>(null);
   const [stations, setStations] = useState<Station[]>([]);
   const [edges, setEdges] = useState<GraphEdge[]>([]);
   const [stationFrom, setStationFrom] = useState("");
@@ -2624,7 +2776,8 @@ export default function App() {
         aria-label="Carte du réseau de transport"
         className="absolute inset-0 md:relative md:h-auto md:flex-1 z-0"
       >
-        <CustomMap route={routeDetail} addressResult={addressResult} stations={deduplicatedStations} rawStations={stations} edges={edges} isDarkMode={isDarkMode} isMobile={isMobile} />
+        <MapStationSearch stations={deduplicatedStations} onSelect={setFocusedStation} />
+        <CustomMap focusedStation={focusedStation} route={routeDetail} addressResult={addressResult} stations={deduplicatedStations} rawStations={stations} edges={edges} isDarkMode={isDarkMode} isMobile={isMobile} />
 
         {/* Widget d'informations trafic */}
         <TrafficReportsWidget reports={trafficReports} />

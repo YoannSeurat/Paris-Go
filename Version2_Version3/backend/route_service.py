@@ -98,6 +98,7 @@ def _legs_from_journey(journey: SimulatedJourney) -> list[SimulatedLegOut]:
                         destination=d.get("destination", ""),
                         expected=d.get("expected", ""),
                         aimed=d.get("aimed", ""),
+                        source=d.get("source", "STATIC"),
                     )
                     for d in leg.realtime_departures
                 ],

@@ -359,15 +359,9 @@ class JourneySimulator:
 
         prim_departure_dt = self._find_next_prim_departure(filtered_rt_departures, current_time)
 
-        if prim_departure_dt is not None:
-            wait_seconds = max(0, int((prim_departure_dt - current_time).total_seconds()))
-            departure_dt = prim_departure_dt
-            arrival_dt   = departure_dt + timedelta(seconds=static_seconds)
-            used_src     = SOURCE_PRIM
-            # N'exposer au frontend que les departs filtres dans la bonne direction
-            rt_departures = filtered_rt_departures
-        else:
-            # --- Tentative 2 : index GTFS avec filtre direction_id ---
+        # On aura besoin des scheduled_departures si pas de PRIM, ou s'il y a moins de 3 départs PRIM
+        scheduled_departures = []
+        if prim_departure_dt is None or len(filtered_rt_departures) < 3:
             stop_next = str(self._graph.nodes[first_v].get("stop_id", ""))
             scheduled_departures = _find_next_scheduled_departures_impl(
                 self._graph_data,
@@ -379,6 +373,36 @@ class JourneySimulator:
                 limit=5,
             )
 
+        if prim_departure_dt is not None:
+            wait_seconds = max(0, int((prim_departure_dt - current_time).total_seconds()))
+            departure_dt = prim_departure_dt
+            arrival_dt   = departure_dt + timedelta(seconds=static_seconds)
+            used_src     = SOURCE_PRIM
+            # N'exposer au frontend que les departs filtres dans la bonne direction
+            rt_departures = filtered_rt_departures
+            for dep in rt_departures:
+                dep["source"] = "PRIM"
+
+            # Si moins de 3 départs réels, compléter à 3 avec le GTFS planifié
+            if len(rt_departures) < 3 and scheduled_departures:
+                gtfs_departures = [
+                    {
+                        "expected": leg["departure_time"].isoformat(),
+                        "aimed": leg["departure_time"].isoformat(),
+                        "destination": direction,
+                        "line": line_name,
+                        "source": "GTFS",
+                    }
+                    for leg in scheduled_departures
+                ]
+                rt_departures = self._merge_departures(
+                    rt_departures,
+                    gtfs_departures,
+                    limit=3,
+                )
+                used_src = SOURCE_MIXED
+        else:
+            # --- Tentative 2 : index GTFS avec filtre direction_id ---
             scheduled = (
                 scheduled_departures[0]
                 if scheduled_departures
@@ -406,6 +430,7 @@ class JourneySimulator:
                     "aimed": leg["departure_time"].isoformat(),
                     "destination": direction,
                     "line": line_name,
+                    "source": "GTFS",
                 }
                 for leg in scheduled_departures
             ]
@@ -588,26 +613,84 @@ class JourneySimulator:
         return valid
     
     @staticmethod
+    def _normalize_time_to_minute(iso_str: str) -> tuple[int, int, int, int, int] | None:
+        if not iso_str:
+            return None
+        try:
+            if iso_str.endswith('Z'):
+                iso_str = iso_str[:-1] + '+00:00'
+            dt = datetime.fromisoformat(iso_str)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc)
+            return (dt.year, dt.month, dt.day, dt.hour, dt.minute)
+        except Exception:
+            return None
+
+    @staticmethod
     def _merge_departures(
         realtime: list[dict],
         scheduled: list[dict],
         limit: int = DISPLAY_DEPARTURES,
     ) -> list[dict]:
 
-        merged = realtime.copy()
+        # Trier d'abord les départs temps réel par heure croissante
+        realtime_sorted = sorted(
+            realtime,
+            key=lambda d: d.get("expected") or d.get("aimed")
+        )
 
-        existing = {
-            dep.get("expected") or dep.get("aimed")
-            for dep in realtime
-        }
+        merged = realtime_sorted.copy()
 
+        # Trouver la date/heure du dernier départ réel
+        latest_rt_dt = None
+        if realtime_sorted:
+            last_dep = realtime_sorted[-1]
+            last_time_str = last_dep.get("expected") or last_dep.get("aimed")
+            if last_time_str:
+                try:
+                    if last_time_str.endswith('Z'):
+                        last_time_str = last_time_str[:-1] + '+00:00'
+                    latest_rt_dt = datetime.fromisoformat(last_time_str)
+                    if latest_rt_dt.tzinfo is not None:
+                        latest_rt_dt = latest_rt_dt.astimezone(timezone.utc)
+                except Exception:
+                    latest_rt_dt = None
+
+        existing = set()
+        for dep in realtime_sorted:
+            key_str = dep.get("expected") or dep.get("aimed")
+            norm = JourneySimulator._normalize_time_to_minute(key_str)
+            if norm:
+                existing.add(norm)
+
+        # Ajouter les départs théoriques (GTFS) qui sont strictement après le dernier temps réel
         for dep in scheduled:
+            key_str = dep.get("expected") or dep.get("aimed")
+            norm = JourneySimulator._normalize_time_to_minute(key_str)
 
-            key = dep.get("expected") or dep.get("aimed")
+            if norm:
+                try:
+                    if key_str.endswith('Z'):
+                        key_str = key_str[:-1] + '+00:00'
+                    dep_dt = datetime.fromisoformat(key_str)
+                    if dep_dt.tzinfo is not None:
+                        dep_dt = dep_dt.astimezone(timezone.utc)
+                except Exception:
+                    dep_dt = None
 
-            if key not in existing:
-                merged.append(dep)
-                existing.add(key)
+                # Ignorer si le départ GTFS est antérieur ou égal au dernier temps réel
+                if latest_rt_dt and dep_dt:
+                    if dep_dt <= latest_rt_dt:
+                        continue
+
+                if norm not in existing:
+                    merged.append(dep)
+                    existing.add(norm)
+            else:
+                # Fallback string comparison en cas d'erreur de parsing
+                key = dep.get("expected") or dep.get("aimed")
+                if key not in {d.get("expected") or d.get("aimed") for d in merged}:
+                    merged.append(dep)
 
         merged.sort(
             key=lambda d: d.get("expected") or d.get("aimed")

@@ -457,6 +457,16 @@ def _serialize_address_option(opt: AddressRouteOption) -> AddressRouteOptionOut:
                 wait_seconds=leg.wait_seconds,
                 travel_seconds=leg.travel_seconds,
                 intermediate_stations=leg.intermediate_stations,
+                realtime_departures=[
+                    RealtimeDepartureOut(
+                        line=d.get("line", ""),
+                        destination=d.get("destination", ""),
+                        expected=d.get("expected", ""),
+                        aimed=d.get("aimed", ""),
+                        source=d.get("source", "STATIC"),
+                    )
+                    for d in leg.realtime_departures
+                ],
                 realtime_source=leg.realtime_source,
             ))
 

@@ -1,7 +1,15 @@
 @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap");
+@import './fonts.css';
 @import "leaflet/dist/leaflet.css";
 @import './tailwind.css';
 @import './theme.css';
+
+:root.dark,
+html.dark,
+.dark {
+  color-scheme: dark;
+}
+
 
 /* ────────────────────────────────────────────────────────────
    Cursor pointer on all clickable elements
