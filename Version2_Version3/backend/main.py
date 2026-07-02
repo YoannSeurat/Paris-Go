@@ -131,6 +131,7 @@ def list_stations() -> list[StationNodeOut]:
             stop_id=data["stop_id"],
             lat=data.get("lat"),
             lon=data.get("lon"),
+            wheelchair_boarding=data.get("wheelchair_boarding", 0),
         )
         for node_id, data in graph.nodes(data=True)
     ]

@@ -94,6 +94,18 @@ img {
 }
 
 /* ────────────────────────────────────────────────────────────
+   PMR Access Emoticon on Hover
+   ──────────────────────────────────────────────────────────── */
+
+.station-name-hover .pmr-emoticon {
+  display: inline-block !important;
+  opacity: 1 !important;
+  width: 14px !important;
+  height: 14px !important;
+  margin-left: 4px !important;
+}
+
+/* ────────────────────────────────────────────────────────────
    Zoom / attribution controls (Light by default, Dark when .dark)
    ──────────────────────────────────────────────────────────── */
 .leaflet-bar {

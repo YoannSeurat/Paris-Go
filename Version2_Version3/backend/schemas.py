@@ -9,6 +9,7 @@ class StationNodeOut(BaseModel):
     stop_id: str
     lat: float | None = None
     lon: float | None = None
+    wheelchair_boarding: int = 0
 
 
 class EdgeOut(BaseModel):
@@ -93,6 +94,7 @@ class RouteStepOut(BaseModel):
     departure_time: str | None = None
     arrival_time:  str | None = None
     realtime_departures: list[RealtimeDepartureOut] | None = None
+    wheelchair_boarding: int = 0
 
 
 # ---------------------------------------------------------------------------

@@ -6,8 +6,9 @@ import {
   Loader2, ChevronDown, ChevronUp, Network, Map as MapIcon,
   X, Info, Train, Sun, Moon,
   AlertTriangle, CheckCircle2,
-  ChevronLeft, ChevronRight
+  ChevronLeft, ChevronRight, Accessibility
 } from "lucide-react";
+import { renderToStaticMarkup } from "react-dom/server";
 import L from "leaflet";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
@@ -53,6 +54,7 @@ interface Station {
   lon: number;
   lines?: string[];
   stop_id?: string;
+  wheelchair_boarding?: number;
 }
 
 interface GraphEdge {
@@ -131,6 +133,8 @@ interface RouteStep {
   lon?: number;
   destination?: string;
   realtime_source?: string;
+  wheelchair_boarding?: number;
+  to_station_wheelchair_boarding?: number;
 }
 
 interface RouteDetail {
@@ -242,6 +246,7 @@ interface BackendStationNode {
   stop_id: string;
   lat?: number;
   lon?: number;
+  wheelchair_boarding: number;
 }
 
 interface BackendEdge {
@@ -565,6 +570,7 @@ const api = {
       lon: item.lon ?? 0,
       lines: item.line_name ? [item.line_name] : [],
       stop_id: item.stop_id,
+      wheelchair_boarding: item.wheelchair_boarding,
     }))
   ),
   connectivity: () => apiFetch<any>("/api/connectivity").then(res => ({
@@ -728,6 +734,16 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     [rawStations],
   );
 
+  const stationAccessibilityByName = useMemo(() => {
+    const accMap: Record<string, boolean> = {};
+    rawStations.forEach(s => {
+      if (s && s.name && s.wheelchair_boarding === 1) {
+        accMap[s.name] = true;
+      }
+    });
+    return accMap;
+  }, [rawStations]);
+
   useEffect(() => {
     const container = containerRef.current;
     if (!container || initializedRef.current) return;
@@ -808,7 +824,10 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         fillOpacity: 1,
       });
       if (!isMobile) {
-        marker.bindTooltip(s.name, { permanent: false, direction: "top", offset: [0, -4], className: "custom-tooltip" });
+        const tooltipText = s.wheelchair_boarding === 1
+          ? `${s.name} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+          : s.name;
+        marker.bindTooltip(tooltipText, { permanent: false, direction: "top", offset: [0, -4], className: "custom-tooltip" });
       }
       marker.addTo(netLayer);
     });
@@ -848,6 +867,10 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         if (!firstOpt) return;
 
         // Origine
+        const isOrigAcc = stationAccessibilityByName[firstOpt.origin_label];
+        const dispOrigin = isOrigAcc
+          ? `${firstOpt.origin_label} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+          : firstOpt.origin_label;
         L.marker(
           [firstOpt.origin_lat, firstOpt.origin_lon],
           {
@@ -856,12 +879,16 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
             zIndexOffset: 1000,
           }
         )
-          .bindTooltip(firstOpt.origin_label, {
+          .bindTooltip(dispOrigin, {
             className: "custom-tooltip",
           })
           .addTo(routeLayer);
 
         // Destination
+        const isDestAcc = stationAccessibilityByName[firstOpt.destination_label];
+        const dispDest = isDestAcc
+          ? `${firstOpt.destination_label} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+          : firstOpt.destination_label;
         L.marker(
           [firstOpt.destination_lat, firstOpt.destination_lon],
           {
@@ -870,7 +897,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
             zIndexOffset: 1000,
           }
         )
-          .bindTooltip(firstOpt.destination_label, {
+          .bindTooltip(dispDest, {
             className: "custom-tooltip",
           })
           .addTo(routeLayer);
@@ -966,6 +993,11 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         const coords = step.geometry?.[idx];
         if (!coords) return;
 
+        const isAcc = stationAccessibilityByName[stopName];
+        const displayName = isAcc
+          ? `${stopName} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+          : stopName;
+
         L.marker(coords, {
           icon: createStationIcon(
             step.line ? getLineBg(step.line) : "#94a3b8",
@@ -975,7 +1007,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
           title: stopName,
           zIndexOffset: 200,
         })
-          .bindTooltip(stopName, {
+          .bindTooltip(displayName, {
             permanent: false,
             direction: "top",
             offset: [0, -6],
@@ -998,12 +1030,16 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     const originLabel = firstOpt?.origin_label || firstStep?.from_station || "";
 
     if (originCoords) {
+      const isAcc = stationAccessibilityByName[originLabel];
+      const displayName = isAcc
+        ? `${originLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+        : originLabel;
       L.marker(originCoords, {
         icon: createPinIcon("#22c55e", isDarkMode),
         title: originLabel,
         zIndexOffset: 1000,
       })
-        .bindTooltip(originLabel, {
+        .bindTooltip(displayName, {
           permanent: false,
           direction: "top",
           className: "custom-tooltip",
@@ -1019,12 +1055,16 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     const destLabel = firstOpt?.destination_label || lastStep?.to_station || "";
 
     if (destCoords) {
+      const isAcc = stationAccessibilityByName[destLabel];
+      const displayName = isAcc
+        ? `${destLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500" />)}`
+        : destLabel;
       L.marker(destCoords, {
         icon: createPinIcon("#f97316", isDarkMode),
         title: destLabel,
         zIndexOffset: 1000,
       })
-        .bindTooltip(destLabel, {
+        .bindTooltip(displayName, {
           permanent: false,
           direction: "top",
           className: "custom-tooltip",
@@ -1235,7 +1275,10 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
                 setQuery(s.name); onChange(s.name); setOpen(false);
               }}>
               <Navigation2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-              <span className="flex-1 truncate">{s.name}</span>
+              <span className="flex-1 truncate station-name-hover">
+                {s.name}
+                {s.wheelchair_boarding === 1 && <Accessibility className="pmr-emoticon hidden text-blue-500" />}
+              </span>
               <div className="flex gap-1 shrink-0">
                 {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
               </div>
@@ -1349,8 +1392,9 @@ function isTimeAfterOrEqual(t1: string, t2: string): boolean {
   }
 }
 
-function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
+function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isStationAccessible }: {
   step: RouteStep; isLast: boolean; expanded: boolean; onToggle: () => void; hideFromStation: boolean;
+  isStationAccessible: (name: string) => boolean;
 }) {
   const isTransit = step.type === "transit";
   const lineColor = step.line ? getLineBg(step.line) : "#334155";
@@ -1367,7 +1411,12 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
       <div className={`flex-1 min-w-0 ${isLast ? "pb-1" : "pb-4"}`}>
         <div className="flex items-center gap-1.5 mb-0.5">
           {step.departure_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.departure_time}</span>}
-          {!hideFromStation && <span className="text-sm font-medium text-slate-900 dark:text-white truncate">{step.from_station}</span>}
+          {!hideFromStation && (
+            <span className="text-sm font-medium text-slate-900 dark:text-white truncate station-name-hover">
+              {step.from_station}
+              {isStationAccessible(step.from_station) && <Accessibility className="pmr-emoticon hidden text-blue-500" />}
+            </span>
+          )}
         </div>
 
         {isTransit && step.line && (
@@ -1414,8 +1463,10 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
         {expanded && step.stops && (
           <div className="ml-2 mb-2 space-y-0.5">
             {step.stops.slice(1, -1).map(s => (
-              <div key={s} className="text-[11px] text-slate-600 dark:text-slate-500 flex items-center gap-1.5">
-                <div className="w-1 h-1 rounded-full bg-slate-600 shrink-0" />{s}
+              <div key={s} className="text-[11px] text-slate-600 dark:text-slate-500 flex items-center gap-1.5 station-name-hover">
+                <div className="w-1 h-1 rounded-full bg-slate-600 shrink-0" />
+                {s}
+                {isStationAccessible(s) && <Accessibility className="pmr-emoticon hidden text-blue-500" />}
               </div>
             ))}
           </div>
@@ -1451,7 +1502,10 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
         {isLast && (
           <div className="flex items-center gap-1.5 mt-2">
             {step.arrival_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.arrival_time}</span>}
-            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">{step.to_station}</span>
+            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate station-name-hover">
+              {step.to_station}
+              {isStationAccessible(step.to_station) && <Accessibility className="pmr-emoticon hidden text-blue-500" />}
+            </span>
           </div>
         )}
       </div>
@@ -1939,7 +1993,16 @@ export default function App() {
       if (!s || !s.name) return;
       const line = s.lines?.[0] || "";
       const key = `${s.name}::${line}`;
-      if (!map.has(key)) map.set(key, { id: s.id, name: s.name, lat: s.lat, lon: s.lon, lines: [line] });
+      if (!map.has(key)) {
+        map.set(key, {
+          id: s.id,
+          name: s.name,
+          lat: s.lat,
+          lon: s.lon,
+          lines: [line],
+          wheelchair_boarding: s.wheelchair_boarding,
+        });
+      }
     });
     return Array.from(map.values());
   }, [stations]);
@@ -2181,6 +2244,16 @@ export default function App() {
   const toggleStep = (i: number) => setExpandedSteps(prev => {
     const n = new Set(prev); n.has(i) ? n.delete(i) : n.add(i); return n;
   });
+
+  const isStationAccessible = useMemo(() => {
+    const accSet = new Set<string>();
+    stations.forEach(s => {
+      if (s.name && s.wheelchair_boarding === 1) {
+        accSet.add(s.name);
+      }
+    });
+    return (name: string) => accSet.has(name);
+  }, [stations]);
 
   const selectedLines = options?.find(o => o.option_index === selectedIdx)?.lines ?? [];
 
@@ -2482,7 +2555,7 @@ export default function App() {
                         setSelectedIdx(null);
                         setSelectedAddressOption(null);
                       }}
-                      className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2.5 dark:bg-white/5 md:bg-blue-100 rounded-lg flex items-center gap-1">
+                      className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2.5 dark:bg-white/5 bg-blue-50 rounded-lg flex items-center gap-1">
                       <ChevronLeft className="w-3 h-3" /> Options
                     </button>
                     <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -2521,7 +2594,8 @@ export default function App() {
                       // const hideFromStation = i > 0 && step.from_station === routeDetail.steps[i - 1].from_station;
                       return (
                         <RouteStepItem key={i} step={step} isLast={i === routeDetail.steps.length - 1}
-                          expanded={expandedSteps.has(i)} onToggle={() => toggleStep(i)} hideFromStation={false} />
+                          expanded={expandedSteps.has(i)} onToggle={() => toggleStep(i)} hideFromStation={false}
+                          isStationAccessible={isStationAccessible} />
                       );
                     })}
                   </div>

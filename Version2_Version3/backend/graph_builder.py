@@ -162,6 +162,15 @@ def build_nodes(
         if isinstance(row, pd.DataFrame):
             row = row.iloc[0]
 
+        wheelchair_boarding = 0
+        if 'wheelchair_boarding' in row:
+            val = row['wheelchair_boarding']
+            if pd.notna(val):
+                try:
+                    wheelchair_boarding = int(val)
+                except ValueError:
+                    pass
+
         for route_id in route_ids:
             node_id = make_node_id(str(stop_id), str(route_id))
             graph.add_node(
@@ -175,6 +184,7 @@ def build_nodes(
                 physical_station=str(row.get("physical_station", stop_id)),
                 lat=row.get('stop_lat'),
                 lon=row.get('stop_lon'),
+                wheelchair_boarding=wheelchair_boarding,
             )
 
 
@@ -812,6 +822,7 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
             "weight":       None,
             "destination":  None,
             "direction_id": None,
+            "wheelchair_boarding": data.get("wheelchair_boarding", 0),
         }
         if i > 0:
             edge = graph[path[i - 1]][node_id]
