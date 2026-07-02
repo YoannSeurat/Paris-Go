@@ -30,6 +30,7 @@ import networkx as nx
 
 import prim_cache as _cache
 from prim_cache import SOURCE_STATIC, SOURCE_GTFS, SOURCE_PRIM, SOURCE_MIXED
+from graph_builder import _find_terminus
 from temporal_routing import (
     JourneyLeg,
     _find_next_scheduled_departures_impl,
@@ -310,9 +311,12 @@ class JourneySimulator:
         station_to   = str(self._graph.nodes[last_v].get("station_name", ""))
         line_name    = str(self._graph.nodes[first_u].get("line_name", ""))
 
-        # Direction depuis l'arete orientee first_u -> first_v (stockee par graph_builder).
-        # Contient le headsign GTFS ex: "Villejuif - Louis Aragon" ou "Mairie d'Ivry".
-        direction = self._get_direction(first_u, first_v, first_edge)
+        # Direction : on parcourt physiquement le graphe depuis last_v dans
+        # le sens du segment jusqu'au bout de la ligne, ce qui donne le vrai
+        # terminus sans ambiguïté même sur les lignes à embranchement.
+        # Même logique que format_path._find_terminus (seule source fiable).
+        penultimate_v = edges[-1][0]   # avant-dernier nœud du segment = u de la dernière arête
+        direction = _find_terminus(self._graph, last_v, penultimate_v, route_id) or ""
 
         # direction_id oriente pour le filtre GTFS (0 ou 1).
         oriented_dir = first_edge.get(f"direction_id_{first_u}_{first_v}")

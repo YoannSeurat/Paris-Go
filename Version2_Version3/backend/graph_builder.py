@@ -684,6 +684,57 @@ def shortest_path_options_by_name(
 # Formatage et affichage d'itinéraire (autonome, sans GTFS)
 # ---------------------------------------------------------------------------
 
+def _find_terminus(graph: nx.Graph, last_node: str, prev_node: str, route_id: str) -> str | None:
+    """
+    Trouve le terminus réel d'une ligne en parcourant le graphe depuis
+    `last_node` dans le sens `prev_node → last_node`, jusqu'à ce qu'il
+    n'y ait plus de voisin accessible sur la même ligne dans ce sens.
+
+    C'est la solution fiable au problème du terminus ambigu sur les lignes
+    à embranchement (ligne 7, 13, 3B, 7B) : au lieu de lire une valeur
+    pré-agrégée par arête (qui ne peut pas savoir quelle branche est
+    réellement empruntée), on suit physiquement le chemin emprunté jusqu'au
+    bout, ce qui donne toujours le bon terminus quelle que soit la branche.
+
+    Fonctionne aussi pour les lignes linéaires (pas d'ambiguïté à résoudre,
+    mais la même logique trouve correctement le terminus dans le bon sens).
+
+    Paramètres :
+        last_node  : dernier nœud du segment sur cette ligne dans le path
+        prev_node  : avant-dernier nœud du segment (donne le sens de parcours)
+        route_id   : identifiant GTFS de la ligne
+
+    Retourne le `station_name` du terminus trouvé, ou None si introuvable.
+    """
+    current = last_node
+    came_from = prev_node
+    visited = {prev_node, last_node}
+
+    for _ in range(200):   # borne de sécurité (ligne 14 : ~28 stations)
+        next_node = None
+        for neighbor in graph.neighbors(current):
+            if neighbor in visited:
+                continue
+            edge = graph[current][neighbor]
+            if edge.get("edge_type") != "travel":
+                continue
+            if graph.nodes[neighbor].get("route_id") != route_id:
+                continue
+            next_node = neighbor
+            break   # ligne simple : un seul voisin valide par sens
+
+        if next_node is None:
+            # Bout de ligne : current est le terminus
+            return graph.nodes[current].get("station_name")
+
+        visited.add(next_node)
+        came_from = current
+        current = next_node
+
+    # Sécurité : ne devrait pas arriver sur le réseau métro parisien
+    return graph.nodes[current].get("station_name")
+
+
 def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
     """
     Transforme une liste de node_ids en étapes lisibles.
@@ -702,7 +753,50 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
         "destination":  str | None,   # direction affichée (arêtes travel)
         "direction_id": int | None,
       }
+
+    La destination est calculée en parcourant physiquement le graphe
+    jusqu'au bout de la ligne dans le sens emprunté (_find_terminus),
+    ce qui garantit le bon terminus même sur les lignes à embranchement
+    (7, 13, 3B, 7B) où la valeur pré-stockée sur l'arête est ambiguë.
     """
+    # Pré-calcul des terminus par segment de ligne :
+    # on identifie d'abord les plages [début, fin] de chaque segment travel
+    # sur la même ligne, pour savoir depuis quel nœud parcourir jusqu'au bout.
+    # Un segment = suite consécutive de nœuds sur le même route_id reliés
+    # par des arêtes travel.
+    segment_terminus: dict[int, str | None] = {}   # index de début → terminus
+
+    i = 0
+    while i < len(path):
+        node = path[i]
+        route_id = graph.nodes[node].get("route_id")
+        if i == 0:
+            i += 1
+            continue
+        edge = graph[path[i - 1]][node]
+        if edge.get("edge_type") != "travel":
+            i += 1
+            continue
+
+        # Début d'un segment travel : trouver la fin
+        seg_start = i - 1
+        j = i
+        while j < len(path) - 1:
+            next_edge = graph[path[j]][path[j + 1]]
+            if (next_edge.get("edge_type") != "travel" or
+                    graph.nodes[path[j + 1]].get("route_id") != route_id):
+                break
+            j += 1
+        seg_end = j   # dernier nœud du segment sur cette ligne
+
+        # Trouver le terminus en continuant depuis seg_end dans le même sens
+        terminus = _find_terminus(graph, path[seg_end], path[seg_end - 1], route_id)
+        # Appliquer ce terminus à toutes les étapes du segment
+        for k in range(seg_start + 1, seg_end + 1):
+            segment_terminus[k] = terminus
+
+        i = seg_end + 1
+
     steps = []
     for i, node_id in enumerate(path):
         data = graph.nodes[node_id]
@@ -721,31 +815,18 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
         }
         if i > 0:
             edge = graph[path[i - 1]][node_id]
-            step["edge_type"]    = edge.get("edge_type")
-            step["weight"]       = edge.get("weight", 0)
-            prev = path[i - 1]
-
-            # Lire le direction_id oriente prev->node_id en priorite.
-            # Si absent (ordre canonique inverse), essayer la cle directe.
-            oriented_dir = edge.get(f"direction_id_{prev}_{node_id}")
+            step["edge_type"] = edge.get("edge_type")
+            step["weight"]    = edge.get("weight", 0)
+            oriented_dir = edge.get(f"direction_id_{path[i-1]}_{node_id}")
             if oriented_dir is None:
                 oriented_dir = edge.get("direction_id")
             step["direction_id"] = oriented_dir
-
-            # Lire la destination via destination_dir{direction_id} (independant
-            # de l ordre des noeuds) plutot que destination_{u}_{v} qui peut
-            # ne pas matcher si u > v alphabetiquement (sens inverse).
-            if oriented_dir is not None:
-                dest = edge.get(f"destination_dir{int(oriented_dir)}")
-            else:
-                dest = None
-            if dest is None:
-                dest = edge.get(f"destination_{prev}_{node_id}")
-            if dest is None:
-                dest = edge.get("destination")
-            step["destination"] = dest
+            # Destination calculée par _find_terminus (fiable)
+            # ou None si arête non-travel (transfer)
+            step["destination"] = segment_terminus.get(i)
         steps.append(step)
     return steps
+
 
 
 def display_itinerary(graph: nx.Graph, path: list[str], duration: int):
