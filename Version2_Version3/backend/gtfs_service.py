@@ -8,6 +8,7 @@ import pandas as pd
 import requests
 
 from config import CACHE_FALLBACK_MESSAGE, CACHE_META_FILE, DATA_DIR, FILES_TO_LOAD, GTFS_URL, OPTIONAL_FILES_TO_LOAD
+from config import ACCEPTED_ROUTE_TYPES
 
 
 def ensure_cache_dir():
@@ -119,9 +120,9 @@ def clean_gtfs_data(dataframes: dict) -> dict:
     # 1. Routes de métro (route_type = 1)
     if "routes" in dataframes:
         routes = dataframes["routes"]
-        metro_routes = routes[routes["route_type"] == 1]
-        cleaned["routes"] = metro_routes
-        metro_route_ids = set(metro_routes["route_id"])
+        transit_routes = routes[routes["route_type"].isin(ACCEPTED_ROUTE_TYPES)]
+        cleaned["routes"] = transit_routes
+        metro_route_ids = set(transit_routes["route_id"])
     else:
         metro_route_ids = set()
         
@@ -241,9 +242,9 @@ def process_graph_data(gtfs_data: dict) -> dict | None:
     calendar = gtfs_data.get("calendar")
     calendar_dates = gtfs_data.get("calendar_dates")
 
-    metro_routes = routes[routes["route_type"] == 1]
+    metro_routes = routes[routes["route_type"].isin(ACCEPTED_ROUTE_TYPES)]
     metro_route_ids = set(metro_routes["route_id"])
-    print(f"{len(metro_routes)} lignes de métro identifiées.")
+    print(f"{len(metro_routes)} lignes identifiées (métro + RER).")
 
     metro_trips = trips[trips["route_id"].isin(metro_route_ids)]
     metro_trip_ids = set(metro_trips["trip_id"])

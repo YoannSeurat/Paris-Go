@@ -36,7 +36,14 @@ const LINE_COLORS: Record<string, { bg: string; text: string }> = {
   "12": { bg: "#00814F", text: "#ffffff" },
   "13": { bg: "#98D4E2", text: "#1a1a1a" },
   "14": { bg: "#662483", text: "#ffffff" },
+  "A": { bg: "#E2001A", text: "#ffffff" },
+  "B": { bg: "#7BA4DB", text: "#ffffff" },
+  "C": { bg: "#F3A429", text: "#1a1a1a" },
+  "D": { bg: "#00814F", text: "#ffffff" },
+  "E": { bg: "#C04191", text: "#ffffff" },
 };
+
+
 
 function lineKey(line: string) {
   return line.replace(/^(Métro|Metro|M|RER|Bus)\s*/i, "").trim();

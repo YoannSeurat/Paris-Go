@@ -47,6 +47,8 @@ from itertools import combinations, islice
 import networkx as nx
 import pandas as pd
 
+from config import GRAPH_PICKLE, GRAPH_META
+
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
@@ -54,8 +56,7 @@ import pandas as pd
 DEFAULT_TRANSFER_TIME = 120  # secondes
 
 CACHE_DIR    = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data')
-GRAPH_PICKLE = os.path.join(CACHE_DIR, 'metro_graph.pkl')
-GRAPH_META   = os.path.join(CACHE_DIR, 'graph_meta.json')
+
 
 
 # ---------------------------------------------------------------------------

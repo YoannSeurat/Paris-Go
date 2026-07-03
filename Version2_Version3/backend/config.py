@@ -14,8 +14,9 @@ API_KEY_ENV_VAR = "IDFM_API_KEY"
 FILES_TO_LOAD = ["stops.txt", "routes.txt", "trips.txt", "stop_times.txt", "transfers.txt"]
 OPTIONAL_FILES_TO_LOAD = ["calendar.txt", "calendar_dates.txt"]
 CACHE_META_FILE = os.path.join(DATA_DIR, "gtfs_meta.json")
-GRAPH_PICKLE = os.path.join(DATA_DIR, "metro_graph.pkl")
-GRAPH_META = os.path.join(DATA_DIR, "graph_meta.json")
+GRAPH_PICKLE = os.path.join(DATA_DIR, "transit_graph.pkl")
+GRAPH_META = os.path.join(DATA_DIR, "transit_graph_meta.json")
+ACCEPTED_ROUTE_TYPES = {1, 2, 12}
 
 CACHE_FALLBACK_MESSAGE = "  Téléchargement échoué — utilisation du cache existant."
 DEFAULT_TRANSFER_TIME = 120
