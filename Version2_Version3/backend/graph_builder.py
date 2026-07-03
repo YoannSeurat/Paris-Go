@@ -47,15 +47,6 @@ from itertools import combinations, islice
 import networkx as nx
 import pandas as pd
 
-FORBIDDEN_EDGES = {
-    ("IDFM:463234",
-     "IDFM:463239",
-     "IDFM:C01380"),
-    ("IDFM:463239",
-     "IDFM:463234",
-     "IDFM:C01380")
-}
-
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
@@ -310,9 +301,6 @@ def build_line_edges(
     edge_info = extract_directed_edge_info(stop_times_df, trips_df)
 
     for (u, v, route_id, direction_id), info in edge_info.items():
-        print((u, v, route_id))
-        if (u, v, route_id) in FORBIDDEN_EDGES:
-            continue
     
         node_u = make_node_id(u, route_id)
         node_v = make_node_id(v, route_id)
@@ -371,7 +359,6 @@ def _add_transfer_edges_for_station(graph: nx.DiGraph, node_list: list[str], tra
     from temporal_routing import haversine_distance, PEDESTRIAN_SPEED_MS
 
     for ni, nj in combinations(node_list, 2):
-
         stop_i = graph.nodes[ni]["stop_id"]
         stop_j = graph.nodes[nj]["stop_id"]
 
