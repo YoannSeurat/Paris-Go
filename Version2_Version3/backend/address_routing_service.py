@@ -43,7 +43,7 @@ from temporal_routing import (
 # Constantes
 # ---------------------------------------------------------------------------
 
-MAX_NEARBY_STATIONS   = 3    # stations candidates de chaque côté
+MAX_NEARBY_STATIONS   = 2    # stations candidates de chaque côté
 MAX_METRO_OPTIONS     = 3    # options Dijkstra par paire de stations
 MAX_TOTAL_OPTIONS     = 5    # options retournées à l'utilisateur
 NEARBY_RADIUS_KM      = 1.2  # rayon de recherche des stations proches
@@ -259,20 +259,50 @@ def compute_address_route(
                 end_lat = end_node_data.get("lat", dst_station.lat)
                 end_lon = end_node_data.get("lon", dst_station.lon)
 
-                # Calculer les trajets à pied précis depuis/vers les quais de la bonne ligne
-                walk_in_actual = compute_walk_leg(
-                    origin.lat, origin.lon,
-                    start_lat, start_lon,
+                # Ajuster géométriquement le segment de marche de départ (sans nouvel appel HTTP lent)
+                walk_in = src_station.walk_leg
+                diff_in = haversine_m(src_station.lat, src_station.lon, start_lat, start_lon)
+                walk_in_dist = walk_in.distance_m + diff_in
+                walk_in_dur = walk_duration_seconds(walk_in_dist)
+                
+                walk_in_geom = list(walk_in.geometry)
+                if walk_in_geom:
+                    walk_in_geom.append((start_lat, start_lon))
+                else:
+                    walk_in_geom = [(origin.lat, origin.lon), (start_lat, start_lon)]
+
+                walk_in_actual = WalkLeg(
                     from_label=origin.label,
                     to_label=src_station.station_name,
-                    use_osrm=use_osrm,
+                    from_lat=origin.lat, from_lon=origin.lon,
+                    to_lat=start_lat, to_lon=start_lon,
+                    distance_m=walk_in_dist,
+                    duration_seconds=walk_in_dur,
+                    geometry=walk_in_geom,
+                    source=walk_in.source,
                 )
-                walk_out_actual = compute_walk_leg(
-                    end_lat, end_lon,
-                    destination.lat, destination.lon,
+
+                # Ajuster géométriquement le segment de marche d'arrivée (sans nouvel appel HTTP lent)
+                walk_out = dst_station.walk_leg
+                diff_out = haversine_m(end_lat, end_lon, dst_station.lat, dst_station.lon)
+                walk_out_dist = walk_out.distance_m + diff_out
+                walk_out_dur = walk_duration_seconds(walk_out_dist)
+
+                walk_out_geom = list(walk_out.geometry)
+                if walk_out_geom:
+                    walk_out_geom.insert(0, (end_lat, end_lon))
+                else:
+                    walk_out_geom = [(end_lat, end_lon), (destination.lat, destination.lon)]
+
+                walk_out_actual = WalkLeg(
                     from_label=dst_station.station_name,
                     to_label=destination.label,
-                    use_osrm=use_osrm,
+                    from_lat=end_lat, from_lon=end_lon,
+                    to_lat=destination.lat, to_lon=destination.lon,
+                    distance_m=walk_out_dist,
+                    duration_seconds=walk_out_dur,
+                    geometry=walk_out_geom,
+                    source=walk_out.source,
                 )
 
                 # Calculer l'heure réelle de départ du métro après la marche
@@ -303,15 +333,6 @@ def compute_address_route(
                 opt.distance_km = round(metro_dist + (opt.distance_walk_m / 1000.0), 2)
                 opt.co2e_g = round(metro_dist * METRO_CO2E_G_PER_PASSENGER_KM, 1)
                 options.append(opt)
-
-                if len(options) >= max_options + 1:  # +1 pour l'option à pied éventuelle
-                    break
-
-            if len(options) >= max_options + 1:
-                break
-
-        if len(options) >= max_options + 1:
-            break
 
     # --- 5. Trier par durée totale et renuméroter ---
     options.sort(key=lambda o: o.total_seconds)
