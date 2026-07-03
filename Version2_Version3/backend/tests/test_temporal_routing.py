@@ -147,7 +147,7 @@ def test_build_route_response_uses_temporal_path():
         departure_time=datetime(2026, 6, 25, 10, 30, tzinfo=timezone.utc),
     )
 
-    assert response.duration_realtime == 900
+    assert response.duration_realtime == 600
     assert response.duration_static == 600
     assert [step.station_name for step in response.path] == ["A", "B"]
     assert response.distance_km > 0

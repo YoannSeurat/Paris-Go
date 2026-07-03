@@ -182,7 +182,15 @@ class JourneySimulator:
 
         # Calculer les totaux
         arrival_time         = current_time
-        total_seconds        = int((arrival_time - departure_time).total_seconds())
+
+        # Ajuster le départ au vrai passage si la première étape est du métro (travel)
+        # pour éviter d'afficher "maintenant" et de gonfler le temps de trajet avec l'attente initiale.
+        journey_departure_time = departure_time
+        if legs and legs[0].edge_type == "travel":
+            legs[0].wait_seconds = 0
+            journey_departure_time = legs[0].departure_time
+
+        total_seconds        = int((arrival_time - journey_departure_time).total_seconds())
         total_wait           = sum(l.wait_seconds for l in legs if l.edge_type == "travel")
         total_travel         = sum(l.travel_seconds for l in legs if l.edge_type in ("travel", "walk"))
         total_transfer       = sum(l.travel_seconds for l in legs if l.edge_type == "transfer")
@@ -197,7 +205,7 @@ class JourneySimulator:
             source_name=source_name or (legs[0].station_from if legs else ""),
             target_name=target_name or (legs[-1].station_to if legs else ""),
             path=path,
-            departure_time=departure_time,
+            departure_time=journey_departure_time,
             arrival_time=arrival_time,
             total_seconds=total_seconds,
             total_wait_seconds=total_wait,

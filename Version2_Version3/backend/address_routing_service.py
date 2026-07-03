@@ -381,7 +381,8 @@ def compute_address_route(
                 )
 
                 # Injecter les legs de marche dans le SimulatedJourney
-                walk_in_leg  = _walk_leg_to_simulated(walk_in_actual, departure_time)
+                opt_departure_time = journey.departure_time - timedelta(seconds=walk_in_actual.duration_seconds)
+                walk_in_leg  = _walk_leg_to_simulated(walk_in_actual, opt_departure_time)
                 walk_out_leg = _walk_leg_to_simulated(walk_out_actual, journey.arrival_time)
                 journey.legs = [walk_in_leg] + journey.legs + [walk_out_leg]
 

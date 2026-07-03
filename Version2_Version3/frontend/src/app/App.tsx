@@ -974,6 +974,7 @@ interface MapProps {
   addressResult?: AddressRouteResponse | null;
   isMobile?: boolean;
   focusedStation?: Station | null;
+  onFocusedStationClear?: () => void;
   onSetDeparture?: (name: string) => void;
   onSetArrival?: (name: string) => void;
   trafficReports?: TrafficReport[];
@@ -988,6 +989,7 @@ function CustomMap({
   isDarkMode,
   isMobile,
   focusedStation,
+  onFocusedStationClear,
   onSetDeparture,
   onSetArrival,
   trafficReports = [],
@@ -1001,6 +1003,7 @@ function CustomMap({
   const [currentZoom, setCurrentZoom] = useState(14);
   const lastRouteSignatureRef = useRef<string>("");
   const hasCenteredRef = useRef(false);
+  const lastFocusedStationIdRef = useRef<string | null>(null);
 
   const bindStationPopup = useCallback((marker: L.Layer, stationName: string, lat: number, lon: number) => {
     marker.on("click", (e) => {
@@ -1406,7 +1409,15 @@ function CustomMap({
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !focusedStation || !focusedStation.lat || !focusedStation.lon) return;
+    if (!map || !focusedStation || !focusedStation.lat || !focusedStation.lon) {
+      lastFocusedStationIdRef.current = null;
+      return;
+    }
+
+    if (lastFocusedStationIdRef.current === focusedStation.id) {
+      return;
+    }
+    lastFocusedStationIdRef.current = focusedStation.id;
 
     map.flyTo([focusedStation.lat, focusedStation.lon], 16, {
       animate: true,
@@ -1439,6 +1450,8 @@ function CustomMap({
           if ((map as any).activePopupStationName === focusedStation.name) {
             (map as any).activePopupStationName = null;
           }
+          onFocusedStationClear?.();
+          lastFocusedStationIdRef.current = null;
           setTimeout(() => {
             try { root.unmount(); } catch (err) { }
           }, 100);
@@ -1447,7 +1460,7 @@ function CustomMap({
     };
 
     map.once("moveend", openPopupAfterFly);
-  }, [focusedStation, rawStations, trafficReports, onSetDeparture, onSetArrival, isDarkMode]);
+  }, [focusedStation, rawStations, trafficReports, onSetDeparture, onSetArrival, isDarkMode, onFocusedStationClear]);
 
   return <div ref={containerRef} style={{ width: "100%", height: "100%", background: isDarkMode ? "#0e1118" : "#f1f5f9", minHeight: 0 }} />;
 }
@@ -2371,6 +2384,9 @@ export default function App() {
   }, [isDarkMode]);
 
   const [focusedStation, setFocusedStation] = useState<Station | null>(null);
+  const clearFocusedStation = useCallback(() => {
+    setFocusedStation(null);
+  }, []);
   const [stations, setStations] = useState<Station[]>([]);
   const [edges, setEdges] = useState<GraphEdge[]>([]);
   const [from, setFrom] = useState("");
@@ -2887,7 +2903,7 @@ export default function App() {
                   )}
                 </div>
                 <button onClick={search} disabled={!from || !to || loading}
-                  className="w-full flex items-center justify-center gap-2.5 py-3.5 md:py-2.5 rounded-xl text-base md:text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#FF639C]/65 dark:bg-[#FF9FC2]/85 dark:text-black disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
+                  className="w-full flex items-center justify-center gap-2.5 py-3.5 md:py-2.5 rounded-xl text-base md:text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#FF639C]/85 dark:bg-[#FF9FC2]/85 dark:text-black disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
                   {loading ? <Loader2 className="w-5 h-5 md:w-4 md:h-4 animate-spin" /> : <Search className="w-5 h-5 md:w-4 md:h-4" />}
                   {loading ? "Recherche…" : "Rechercher"}
                 </button>
@@ -3013,6 +3029,7 @@ export default function App() {
         <MapStationSearch stations={deduplicatedStations} onSelect={setFocusedStation} />
         <CustomMap
           focusedStation={focusedStation}
+          onFocusedStationClear={clearFocusedStation}
           route={routeDetail}
           addressResult={addressResult}
           stations={deduplicatedStations}
