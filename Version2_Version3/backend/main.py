@@ -143,8 +143,9 @@ def list_stations() -> list[StationNodeOut]:
 )
 def get_connectivity() -> ConnectivityResponse:
     graph = _ensure_graph()
+    is_conn = nx.is_weakly_connected(graph) if graph.is_directed() else nx.is_connected(graph)
     return ConnectivityResponse(
-        is_connected=nx.is_connected(graph),
+        is_connected=is_conn,
         node_count=graph.number_of_nodes(),
         edge_count=graph.number_of_edges(),
     )
@@ -556,4 +557,5 @@ if __name__ == "__main__":
     metro_graph, _, _ = build_metro_graph()
 
     print(f"\n[GRAPHE] {metro_graph.number_of_nodes()} nœuds | {metro_graph.number_of_edges()} arêtes")
-    print(f"[GRAPHE] Connecté : {nx.is_connected(metro_graph)}")
+    is_conn = nx.is_weakly_connected(metro_graph) if metro_graph.is_directed() else nx.is_connected(metro_graph)
+    print(f"[GRAPHE] Connecté : {is_conn}")

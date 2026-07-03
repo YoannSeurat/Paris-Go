@@ -378,8 +378,10 @@ function legsToStepsWithWalk(
   stations: Station[]
 ): RouteStep[] {
   const coordsByName: Record<string, [number, number]> = {};
+  const coordsByStopId: Record<string, [number, number]> = {};
   stations.forEach(s => {
     if (s.name && s.lat && s.lon) coordsByName[s.name] = [s.lat, s.lon];
+    if (s.stop_id && s.lat && s.lon) coordsByStopId[s.stop_id] = [s.lat, s.lon];
   });
   const getCoords = (name: string): [number, number] => coordsByName[name] ?? [0, 0];
 
@@ -394,9 +396,18 @@ function legsToStepsWithWalk(
     if ((leg as any).geometry && (leg as any).geometry.length >= 2) {
       geometry = (leg as any).geometry;
     } else {
-      const allNames = [leg.station_from, ...leg.intermediate_stations, leg.station_to];
-      const pts = allNames.map(getCoords).filter(([lat, lon]) => lat !== 0 || lon !== 0);
-      geometry = pts.length >= 2 ? pts : undefined;
+      const fromCoords = coordsByStopId[leg.stop_id_from] ?? getCoords(leg.station_from);
+      const toCoords = coordsByStopId[leg.stop_id_to] ?? getCoords(leg.station_to);
+
+      const pts: [number, number][] = [fromCoords];
+      leg.intermediate_stations.forEach(name => {
+        const c = getCoords(name);
+        if (c[0] !== 0 || c[1] !== 0) pts.push(c);
+      });
+      pts.push(toCoords);
+
+      const validGeometry = pts.filter(([lat, lon]) => lat !== 0 || lon !== 0);
+      geometry = validGeometry.length >= 2 ? validGeometry : undefined;
     }
 
     return {
@@ -755,15 +766,23 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     [rawStations],
   );
 
-  const stationAccessibilityByName = useMemo(() => {
-    const accMap: Record<string, boolean> = {};
+  const stationAccessibilityKeys = useMemo(() => {
+    const keys = new Set<string>();
     rawStations.forEach(s => {
       if (s && s.name && s.wheelchair_boarding === 1) {
-        accMap[s.name] = true;
+        const line = s.lines?.[0] || "";
+        keys.add(`${s.name}::${line}`);
       }
     });
-    return accMap;
+    return keys;
   }, [rawStations]);
+
+  const isStationAccessibleOnLine = useCallback((name: string, line?: string) => {
+    if (!line) {
+      return rawStations.some(s => s && s.name === name && s.wheelchair_boarding === 1);
+    }
+    return stationAccessibilityKeys.has(`${name}::${line}`);
+  }, [rawStations, stationAccessibilityKeys]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -807,7 +826,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     const netLayer = networkLayerRef.current;
     if (!map || !netLayer) return;
     netLayer.clearLayers();
-    if (route || addressResult || stations.length === 0) return;
+    if (route || stations.length === 0) return;
 
     const displayedKeys = new Set(stations.map(s => `${s.name}::${s.lines?.[0] || ""}`));
     const drawnPairs = new Set<string>();
@@ -899,78 +918,6 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     // Aucun itinéraire métro
     if (!route) {
       lastRouteSignatureRef.current = "";
-
-      // ============================
-      // Affichage des adresses + marche
-      // ============================
-      if (addressResult) {
-        const firstOpt = addressResult.options[0];
-        if (!firstOpt) return;
-
-        // Origine
-        const isOrigAcc = stationAccessibilityByName[firstOpt.origin_label];
-        const dispOrigin = isOrigAcc
-          ? `${firstOpt.origin_label} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
-          : firstOpt.origin_label;
-        L.marker(
-          [firstOpt.origin_lat, firstOpt.origin_lon],
-          {
-            icon: createPinIcon("#22c55e", isDarkMode),
-            title: firstOpt.origin_label,
-            zIndexOffset: 1000,
-          }
-        )
-          .bindTooltip(dispOrigin, {
-            className: "custom-tooltip",
-          })
-          .addTo(routeLayer);
-
-        // Destination
-        const isDestAcc = stationAccessibilityByName[firstOpt.destination_label];
-        const dispDest = isDestAcc
-          ? `${firstOpt.destination_label} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
-          : firstOpt.destination_label;
-        L.marker(
-          [firstOpt.destination_lat, firstOpt.destination_lon],
-          {
-            icon: createPinIcon("#f97316", isDarkMode),
-            title: firstOpt.destination_label,
-            zIndexOffset: 1000,
-          }
-        )
-          .bindTooltip(dispDest, {
-            className: "custom-tooltip",
-          })
-          .addTo(routeLayer);
-
-        // Marche à pied
-        [firstOpt.walk_to_first, firstOpt.walk_from_last].forEach((walk) => {
-          if (!walk || walk.geometry.length < 2) return;
-
-          const pts = walk.geometry.map(
-            ([lat, lon]: [number, number]) => [lat, lon] as L.LatLngTuple
-          );
-
-          L.polyline(pts, {
-            color: "#a855f7",
-            weight: 3,
-            opacity: 0.7,
-            dashArray: "6 5",
-          }).addTo(routeLayer);
-        });
-
-        const allPts: L.LatLngTuple[] = [
-          [firstOpt.origin_lat, firstOpt.origin_lon],
-          [firstOpt.destination_lat, firstOpt.destination_lon],
-        ];
-
-        map.fitBounds(L.latLngBounds(allPts), {
-          padding: [60, 60],
-          maxZoom: 15,
-          animate: true,
-        });
-      }
-
       return;
     }
 
@@ -995,10 +942,14 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
       latlngs.forEach((p) => allPts.push(p));
 
+      const weight = isTransfer
+        ? Math.max(0.8, (currentZoom - 10) * 0.5)
+        : Math.max(1.2, (currentZoom - 10) * 0.9);
+
       if (isTransfer) {
         L.polyline(latlngs, {
           color: "#000",
-          weight: 5,
+          weight: weight,
           opacity: 0.1,
           lineCap: "round",
           lineJoin: "round",
@@ -1006,7 +957,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
         L.polyline(latlngs, {
           color,
-          weight: 3,
+          weight: weight,
           opacity: 0.9,
           dashArray: "5, 5",
           lineCap: "round",
@@ -1015,7 +966,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
       } else {
         L.polyline(latlngs, {
           color: "#000",
-          weight: 9,
+          weight: weight,
           opacity: 0.25,
           lineCap: "round",
           lineJoin: "round",
@@ -1023,7 +974,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
         L.polyline(latlngs, {
           color,
-          weight: 6,
+          weight: weight,
           opacity: 0.95,
           lineCap: "round",
           lineJoin: "round",
@@ -1034,7 +985,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         const coords = step.geometry?.[idx];
         if (!coords) return;
 
-        const isAcc = stationAccessibilityByName[stopName];
+        const isAcc = isStationAccessibleOnLine(stopName, step.line);
         const displayName = isAcc
           ? `${stopName} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
           : stopName;
@@ -1071,7 +1022,8 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     const originLabel = firstOpt?.origin_label || firstStep?.from_station || "";
 
     if (originCoords) {
-      const isAcc = stationAccessibilityByName[originLabel];
+      const firstLine = (firstStep?.type === "transit") ? firstStep.line : undefined;
+      const isAcc = isStationAccessibleOnLine(originLabel, firstLine);
       const displayName = isAcc
         ? `${originLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
         : originLabel;
@@ -1096,7 +1048,8 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     const destLabel = firstOpt?.destination_label || lastStep?.to_station || "";
 
     if (destCoords) {
-      const isAcc = stationAccessibilityByName[destLabel];
+      const lastLine = (lastStep?.type === "transit") ? lastStep.line : undefined;
+      const isAcc = isStationAccessibleOnLine(destLabel, lastLine);
       const displayName = isAcc
         ? `${destLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
         : destLabel;
@@ -1450,7 +1403,32 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
 
 // ─── RouteOptionCard ──────────────────────────────────────────────────────────
 
-function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption; selected: boolean; onClick: () => void }) {
+function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption | AddressRouteOption; selected: boolean; onClick: () => void }) {
+  const isAddress = "total_seconds" in opt;
+  const duration_minutes = isAddress
+    ? Math.round((opt as AddressRouteOption).total_seconds / 60)
+    : (opt as RouteOption).duration_minutes;
+  const distance_km = isAddress
+    ? (opt as AddressRouteOption).distance_km || 0
+    : (opt as RouteOption).distance_km;
+  const co2_grams = isAddress
+    ? (opt as AddressRouteOption).co2e_g || 0
+    : (opt as RouteOption).co2_grams;
+  const n_transfers = isAddress
+    ? (opt as AddressRouteOption).legs.filter(l => l.edge_type === "transfer").length
+    : (opt as RouteOption).n_transfers;
+  const departure_time = isAddress
+    ? formatIsoToTime((opt as AddressRouteOption).departure_time)
+    : (opt as RouteOption).departure_time;
+  const arrival_time = isAddress
+    ? formatIsoToTime((opt as AddressRouteOption).arrival_time)
+    : (opt as RouteOption).arrival_time;
+
+  const isWalkOnly = isAddress && (opt as AddressRouteOption).is_walk_only;
+  const lines = isAddress
+    ? (opt as AddressRouteOption).legs.filter(l => l.edge_type === "travel").map(l => l.line_name)
+    : (opt as RouteOption).lines;
+
   return (
     <button onClick={onClick}
       className={`w-full text-left rounded-xl border px-4 py-3 transition-all ${selected
@@ -1458,29 +1436,35 @@ function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption; selecte
         : "bg-slate-50 dark:bg-[#1e2433] border-slate-200 dark:border-white/8 hover:bg-slate-100 dark:hover:bg-white/5 hover:border-white/15"}`}>
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-1.5 flex-wrap mb-1.5">
-            {opt.lines.map((l, i) => (
-              <span key={i} className="flex items-center gap-1">
-                {i > 0 && <ChevronRight className="w-2.5 h-2.5 text-slate-600 dark:text-slate-500" />}
-                <LineBadge line={l} size="md" />
-              </span>
-            ))}
-          </div>
+          {isWalkOnly ? (
+            <div className="flex items-center gap-1.5 text-sm font-medium text-slate-700 dark:text-slate-300">
+              <span>Trajet à pied</span>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 flex-wrap mb-1.5">
+              {lines.map((l, i) => (
+                <span key={i} className="flex items-center gap-1">
+                  {i > 0 && <ChevronRight className="w-2.5 h-2.5 text-slate-600 dark:text-slate-500" />}
+                  {l && <LineBadge line={l} size="md" />}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
         <div className="text-right shrink-0">
-          <div className="text-lg font-semibold text-slate-900 dark:text-white font-mono">{fmtMin(opt.duration_minutes)}</div>
-          {opt.departure_time && opt.arrival_time && (
+          <div className="text-lg font-semibold text-slate-900 dark:text-white font-mono">{fmtMin(duration_minutes)}</div>
+          {departure_time && arrival_time && (
             <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono flex items-center gap-1 justify-end mt-0.5">
-              {opt.departure_time} <ChevronRight className="w-2.5 h-2.5 text-slate-500" /> {opt.arrival_time}
+              {departure_time} <ChevronRight className="w-2.5 h-2.5 text-slate-500" /> {arrival_time}
             </div>
           )}
         </div>
       </div>
-      <div className="flex items-center gap-3 mt-2 text-[11px] text-slate-500 dark:text-slate-400">
-        <span>{fmtDist(opt.distance_km)}</span>
+      <div className="flex items-center gap-3 mt-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1.5 border-t border-slate-200/50 dark:border-white/5">
+        <span>{fmtDist(distance_km)}</span>
         <span className="text-slate-600">·</span>
-        <span className="flex items-center gap-1"><Leaf className="w-3 h-3 text-green-500/70" />{fmtCO2(opt.co2_grams)}</span>
-        {opt.n_transfers > 0 && (<><span className="text-slate-600">·</span><span>{opt.n_transfers} corresp.</span></>)}
+        <span className="flex items-center gap-1"><Leaf className="w-3 h-3 text-green-500/70" />{fmtCO2(co2_grams)}</span>
+        {n_transfers > 0 && (<><span className="text-slate-600">·</span><span>{n_transfers} corresp.</span></>)}
       </div>
     </button >
   );
@@ -1527,7 +1511,7 @@ function isTimeAfterOrEqual(t1: string, t2: string): boolean {
 
 function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isStationAccessible }: {
   step: RouteStep; isLast: boolean; expanded: boolean; onToggle: () => void; hideFromStation: boolean;
-  isStationAccessible: (name: string) => boolean;
+  isStationAccessible: (name: string, line?: string) => boolean;
 }) {
   const isTransit = step.type === "transit";
   const lineColor = step.line ? getLineBg(step.line) : "#334155";
@@ -1547,7 +1531,7 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isSt
           {!hideFromStation && (
             <span className="text-sm font-medium text-slate-900 dark:text-white truncate station-name-hover">
               {step.from_station}
-              {isStationAccessible(step.from_station) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
+              {isStationAccessible(step.from_station, step.line) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
             </span>
           )}
         </div>
@@ -1608,7 +1592,7 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isSt
               <div key={s} className="text-[11px] text-slate-600 dark:text-slate-500 flex items-center gap-1.5 station-name-hover">
                 <div className="w-1 h-1 rounded-full bg-slate-600 shrink-0" />
                 {s}
-                {isStationAccessible(s) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
+                {isStationAccessible(s, step.line) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
               </div>
             ))}
           </div>
@@ -1646,7 +1630,7 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isSt
             {step.arrival_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.arrival_time}</span>}
             <span className="text-sm font-semibold text-slate-900 dark:text-white truncate station-name-hover">
               {step.to_station}
-              {isStationAccessible(step.to_station) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
+              {isStationAccessible(step.to_station, step.line) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
             </span>
           </div>
         )}
@@ -2251,6 +2235,12 @@ export default function App() {
 
     // Construire un RouteDetail depuis les legs déjà simulés
     // pour réutiliser le même composant d'affichage que le mode station
+    const filteredLegs = opt.legs.filter((leg, idx) => {
+      if (idx === 0 && leg.edge_type === "walk" && opt.walk_to_first) return false;
+      if (idx === opt.legs.length - 1 && leg.edge_type === "walk" && opt.walk_from_last) return false;
+      return true;
+    });
+
     const allLegs = [
       ...(opt.walk_to_first ? [{
         edge_type: "walk",
@@ -2271,7 +2261,7 @@ export default function App() {
         geometry: opt.walk_to_first.geometry,
         distance_m: opt.walk_to_first.distance_m,
       } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
-      ...opt.legs,
+      ...filteredLegs,
       ...(opt.walk_from_last ? [{
         edge_type: "walk",
         line_name: "",
@@ -2321,6 +2311,12 @@ export default function App() {
           const res = await api.addressRoute(from, to, departureTime || undefined);
           const opt = res.options.find(o => o.option_index === routeDetail.option_index);
           if (opt) {
+            const filteredLegs = opt.legs.filter((leg, idx) => {
+              if (idx === 0 && leg.edge_type === "walk" && opt.walk_to_first) return false;
+              if (idx === opt.legs.length - 1 && leg.edge_type === "walk" && opt.walk_from_last) return false;
+              return true;
+            });
+
             const allLegs = [
               ...(opt.walk_to_first ? [{
                 edge_type: "walk",
@@ -2341,7 +2337,7 @@ export default function App() {
                 geometry: opt.walk_to_first.geometry,
                 distance_m: opt.walk_to_first.distance_m,
               } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
-              ...opt.legs,
+              ...filteredLegs,
               ...(opt.walk_from_last ? [{
                 edge_type: "walk",
                 line_name: "",
@@ -2398,13 +2394,20 @@ export default function App() {
   });
 
   const isStationAccessible = useMemo(() => {
-    const accSet = new Set<string>();
+    const accKeys = new Set<string>();
+    const accNames = new Set<string>();
     stations.forEach(s => {
       if (s.name && s.wheelchair_boarding === 1) {
-        accSet.add(s.name);
+        accNames.add(s.name);
+        s.lines?.forEach(line => {
+          accKeys.add(`${s.name}::${line}`);
+        });
       }
     });
-    return (name: string) => accSet.has(name);
+    return (name: string, line?: string) => {
+      if (!line) return accNames.has(name);
+      return accKeys.has(`${name}::${line}`);
+    };
   }, [stations]);
 
   const selectedLines = options?.find(o => o.option_index === selectedIdx)?.lines ?? [];
@@ -2533,7 +2536,7 @@ export default function App() {
               {!options && (
                 <div className="space-y-1 pb-1">
                   <p className="text-s text-slate-500 dark:text-slate-400 leading-normal">
-                    Paris'Go, Go, Go !
+                    Go, Go, Paris'Go !
                   </p>
                 </div>
               )}
@@ -2645,54 +2648,12 @@ export default function App() {
                     </button>
                   </div>
                   {addressResult.options.map(opt => (
-                    <button
+                    <RouteOptionCard
                       key={opt.option_index}
+                      opt={opt}
+                      selected={selectedAddressOption?.option_index === opt.option_index}
                       onClick={() => selectAddressOption(opt)}
-                      className={`w-full text-left bg-slate-50 dark:bg-[#1e2433] border rounded-xl px-4 py-3 space-y-2 transition-all
-                        hover:border-blue-500/40 hover:bg-slate-100 dark:hover:bg-white/5
-                        ${selectedAddressOption?.option_index === opt.option_index
-                          ? "border-blue-500/50 ring-1 ring-blue-500/30 bg-blue-600/10"
-                          : "border-slate-200 dark:border-white/8"}`}
-                    >
-                      {/* contenu identique à avant */}
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex-1">
-                          {opt.is_walk_only ? (
-                            <div className="flex items-center gap-1.5 text-sm font-medium text-slate-700 dark:text-slate-300">
-                              <span>Trajet à pied</span>
-                            </div>
-                          ) : (
-                            <div className="flex items-center gap-1 flex-wrap">
-                              {opt.legs.filter(l => l.edge_type === "travel").map((l, i) => (
-                                <span key={i} className="flex items-center gap-1">
-                                  {i > 0 && <ChevronRight className="w-2.5 h-2.5 text-slate-500" />}
-                                  {l.line_name && <LineBadge line={l.line_name} size="sm" />}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="text-lg font-semibold text-slate-900 dark:text-white font-mono">
-                            {fmtMin(Math.round(opt.total_seconds / 60))}
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono flex items-center gap-1">
-                            {formatIsoToTime(opt.departure_time)} <ChevronRight className="w-2.5 h-2.5 text-slate-500" /> {formatIsoToTime(opt.arrival_time)}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-3 mt-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1.5 border-t border-slate-200/50 dark:border-white/5">
-                        <span>{fmtDist(opt.distance_km || 0)}</span>
-                        <span className="text-slate-600">·</span>
-                        <span className="flex items-center gap-1"><Leaf className="w-3 h-3 text-green-500/70" />{fmtCO2(opt.co2e_g || 0)}</span>
-                        {opt.legs.filter(l => l.edge_type === "transfer").length > 0 && (
-                          <>
-                            <span className="text-slate-600">·</span>
-                            <span>{opt.legs.filter(l => l.edge_type === "transfer").length} corresp.</span>
-                          </>
-                        )}
-                      </div>
-                    </button>
+                    />
                   ))}
                 </div>
               )}

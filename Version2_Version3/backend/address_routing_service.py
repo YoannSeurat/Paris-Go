@@ -228,37 +228,6 @@ def compute_address_route(
             if src_station.station_name == dst_station.station_name:
                 continue
 
-            walk_in  = src_station.walk_leg
-            walk_out = dst_station.walk_leg
-
-            if walk_in is None or walk_out is None:
-                continue
-
-            # Calculer l'heure à laquelle on arrive à la station de départ
-            metro_departure = departure_time + timedelta(seconds=walk_in.duration_seconds)
-
-            # Mise à jour des labels de marche
-            walk_in  = WalkLeg(
-                from_label=origin.label,
-                to_label=src_station.station_name,
-                from_lat=origin.lat, from_lon=origin.lon,
-                to_lat=src_station.lat, to_lon=src_station.lon,
-                distance_m=walk_in.distance_m,
-                duration_seconds=walk_in.duration_seconds,
-                geometry=walk_in.geometry,
-                source=walk_in.source,
-            )
-            walk_out = WalkLeg(
-                from_label=dst_station.station_name,
-                to_label=destination.label,
-                from_lat=dst_station.lat, from_lon=dst_station.lon,
-                to_lat=destination.lat, to_lon=destination.lon,
-                distance_m=walk_out.distance_m,
-                duration_seconds=walk_out.duration_seconds,
-                geometry=walk_out.geometry,
-                source=walk_out.source,
-            )
-
             # Dijkstra entre les deux stations
             try:
                 metro_options = shortest_path_options_by_name(
@@ -281,6 +250,34 @@ def compute_address_route(
                     continue
                 seen_paths.add(path_key)
 
+                # Obtenir les coordonnées exactes des quais de métro de départ et d'arrivée pour ce trajet spécifique
+                start_node_data = graph.nodes[path[0]]
+                end_node_data = graph.nodes[path[-1]]
+
+                start_lat = start_node_data.get("lat", src_station.lat)
+                start_lon = start_node_data.get("lon", src_station.lon)
+                end_lat = end_node_data.get("lat", dst_station.lat)
+                end_lon = end_node_data.get("lon", dst_station.lon)
+
+                # Calculer les trajets à pied précis depuis/vers les quais de la bonne ligne
+                walk_in_actual = compute_walk_leg(
+                    origin.lat, origin.lon,
+                    start_lat, start_lon,
+                    from_label=origin.label,
+                    to_label=src_station.station_name,
+                    use_osrm=use_osrm,
+                )
+                walk_out_actual = compute_walk_leg(
+                    end_lat, end_lon,
+                    destination.lat, destination.lon,
+                    from_label=dst_station.station_name,
+                    to_label=destination.label,
+                    use_osrm=use_osrm,
+                )
+
+                # Calculer l'heure réelle de départ du métro après la marche
+                metro_departure = departure_time + timedelta(seconds=walk_in_actual.duration_seconds)
+
                 # Simulation temporelle du trajet métro
                 journey = simulator.simulate(
                     path,
@@ -290,17 +287,17 @@ def compute_address_route(
                 )
 
                 # Injecter les legs de marche dans le SimulatedJourney
-                walk_in_leg  = _walk_leg_to_simulated(walk_in, departure_time)
-                walk_out_leg = _walk_leg_to_simulated(walk_out, journey.arrival_time)
+                walk_in_leg  = _walk_leg_to_simulated(walk_in_actual, departure_time)
+                walk_out_leg = _walk_leg_to_simulated(walk_out_actual, journey.arrival_time)
                 journey.legs = [walk_in_leg] + journey.legs + [walk_out_leg]
 
                 opt = AddressRouteOption(
                     option_index=len(options),
                     origin=origin,
                     destination=destination,
-                    walk_to_first=walk_in,
+                    walk_to_first=walk_in_actual,
                     journey=journey,
-                    walk_from_last=walk_out,
+                    walk_from_last=walk_out_actual,
                 )
                 metro_dist = compute_route_distance_km(graph, path)
                 opt.distance_km = round(metro_dist + (opt.distance_walk_m / 1000.0), 2)

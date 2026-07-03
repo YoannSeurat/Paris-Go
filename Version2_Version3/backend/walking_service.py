@@ -20,9 +20,9 @@ import requests
 # Constantes
 # ---------------------------------------------------------------------------
 
-WALK_SPEED_KMH      = 5.0         # vitesse piétonne moyenne
+WALK_SPEED_KMH      = 4.0         # vitesse piétonne moyenne
 SINUOSITY_FACTOR    = 1.3         # distance réelle ≈ vol d'oiseau × 1.3
-OSRM_BASE_URL       = "http://router.project-osrm.org/route/v1/foot"
+OSRM_BASE_URL       = "https://routing.openstreetmap.de/routed-foot/route/v1/foot"
 OSRM_TIMEOUT        = 5           # secondes
 MAX_WALK_MINUTES    = 20          # seuil au-delà duquel on ne propose pas le trajet 100% à pied
 WALK_ONLY_MAX_KM    = 1.5         # distance max pour proposer un trajet 100% à pied
@@ -94,9 +94,11 @@ def _walk_osrm(
     """
     try:
         url = f"{OSRM_BASE_URL}/{from_lon},{from_lat};{to_lon},{to_lat}"
+        headers = {"User-Agent": "Paris-Go/2.0 (pedestrian routing)"}
         resp = requests.get(
             url,
             params={"overview": "simplified", "geometries": "geojson"},
+            headers=headers,
             timeout=OSRM_TIMEOUT,
         )
         resp.raise_for_status()
@@ -107,7 +109,7 @@ def _walk_osrm(
 
         route = data["routes"][0]
         distance_m = route["distance"]
-        duration_s = int(route["duration"])
+        duration_s = walk_duration_seconds(distance_m)
 
         # Extraire la géométrie (coordonnées OSRM = [lon, lat], on inverse en [lat, lon])
         coords = route["geometry"]["coordinates"]
