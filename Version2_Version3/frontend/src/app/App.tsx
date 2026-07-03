@@ -385,7 +385,9 @@ function legsToStepsWithWalk(
   });
   const getCoords = (name: string): [number, number] => coordsByName[name] ?? [0, 0];
 
-  return legs.map((leg): RouteStep => {
+  const filteredLegs = legs.filter(leg => !(leg.edge_type === "walk" && leg.travel_seconds === 0));
+
+  return filteredLegs.map((leg): RouteStep => {
     const type: RouteStep["type"] =
       leg.edge_type === "transfer" ? "transfer"
         : leg.edge_type === "walk" ? "walk"
@@ -1221,15 +1223,12 @@ function getSearchScore(station: Station, query: string): number {
 
 // ─── SmartInput ───────────────────────────────────────────────────────────────
 // Accepte à la fois les noms de stations (autocomplétion) et les adresses libres.
-
-function SmartInput({ value, onChange, placeholder, stations, icon, mode, onModeChange }: {
+function SmartInput({ value, onChange, placeholder, stations, icon }: {
   value: string;
   onChange: (v: string) => void;
   placeholder: string;
   stations: Station[];
   icon: React.ReactNode;
-  mode: InputMode;
-  onModeChange: (m: InputMode) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState(value);
@@ -1243,18 +1242,18 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
   useEffect(() => { setQuery(value); }, [value]);
 
   const stationMatches = useMemo(() => {
-    if (!query.trim() || mode === "address") return [];
+    if (!query.trim()) return [];
     return stations
       .map(s => ({ station: s, score: getSearchScore(s, query) }))
       .filter(x => x.score > 0)
       .sort((a, b) => b.score - a.score)
       .map(x => x.station)
-      .slice(0, 7);
-  }, [stations, query, mode]);
+      .slice(0, 5);
+  }, [stations, query]);
 
   // Hook d'autocomplétion des adresses avec debounce
   useEffect(() => {
-    if (mode !== "address" || !query.trim() || query.length < 3) {
+    if (!query.trim() || query.length < 3) {
       setAddressMatches([]);
       return;
     }
@@ -1272,7 +1271,7 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
     }, 300); // 300ms debounce
 
     return () => clearTimeout(delayDebounceFn);
-  }, [query, mode]);
+  }, [query]);
 
   const geolocalize = async () => {
     if (!navigator.geolocation) {
@@ -1323,23 +1322,21 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
           value={query}
           onChange={e => { setQuery(e.target.value); onChange(e.target.value); setOpen(true); }}
           onFocus={() => setOpen(true)}
-          placeholder={mode === "address" ? placeholder.replace("Station", "Adresse") : placeholder}
+          placeholder={placeholder}
           className="bg-transparent outline-none text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full"
         />
-        {mode === "address" && (
-          <button
-            onClick={geolocalize}
-            type="button"
-            title="Utiliser ma position actuelle"
-            className="text-slate-500 hover:text-blue-500 transition-colors shrink-0 p-0.5 rounded hover:bg-slate-100 dark:hover:bg-white/5"
-          >
-            {geolocating ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Navigation2 className="w-3.5 h-3.5 rotate-45" />
-            )}
-          </button>
-        )}
+        <button
+          onClick={geolocalize}
+          type="button"
+          title="Utiliser ma position actuelle"
+          className="text-slate-500 hover:text-blue-500 transition-colors shrink-0 p-0.5 rounded hover:bg-slate-100 dark:hover:bg-white/5 mr-1"
+        >
+          {geolocating ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Navigation2 className="w-3.5 h-3.5 rotate-45" />
+          )}
+        </button>
         {loadingSuggestions ? (
           <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin shrink-0" />
         ) : query ? (
@@ -1349,51 +1346,62 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
         ) : null}
       </div>
 
-
-      {/* Dropdown suggestions stations */}
-      {open && mode === "station" && stationMatches.length > 0 && (
-        <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden">
-          {stationMatches.map(s => (
-            <button key={s.id}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
-              onMouseDown={e => {
-                e.preventDefault();
-                setQuery(s.name); onChange(s.name); setOpen(false);
-              }}>
-              <Navigation2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-              <span className="flex-1 truncate station-name-hover">
-                {s.name}
-                {s.wheelchair_boarding === 1 && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
-              </span>
-              <div className="flex gap-1 shrink-0">
-                {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
+      {open && (stationMatches.length > 0 || addressMatches.length > 0) && (
+        <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden max-h-80 overflow-y-auto">
+          {/* Section Stations */}
+          {stationMatches.length > 0 && (
+            <div>
+              <div className="bg-slate-100/60 dark:bg-white/3 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-200/50 dark:border-white/5">
+                <Train className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span>Stations de Métro</span>
               </div>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* Dropdown suggestions adresses */}
-      {open && mode === "address" && addressMatches.length > 0 && (
-        <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden max-h-60 overflow-y-auto">
-          {addressMatches.map((addr, idx) => (
-            <button key={idx}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
-              onMouseDown={e => {
-                e.preventDefault();
-                setQuery(addr.label); onChange(addr.label); setOpen(false);
-              }}>
-              <MapIcon className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-              <div className="flex-1 min-w-0">
-                <div className="truncate font-medium">{addr.label}</div>
-                {addr.postcode && addr.city && (
-                  <div className="text-[11px] text-slate-500 truncate">
-                    {addr.postcode} {addr.city}
+              {stationMatches.map(s => (
+                <button key={s.id}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
+                  onMouseDown={e => {
+                    e.preventDefault();
+                    setQuery(s.name); onChange(s.name); setOpen(false);
+                  }}>
+                  <Navigation2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span className="flex-1 truncate station-name-hover">
+                    {s.name}
+                    {s.wheelchair_boarding === 1 && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
+                  </span>
+                  <div className="flex gap-1 shrink-0">
+                    {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
                   </div>
-                )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Section Adresses */}
+          {addressMatches.length > 0 && (
+            <div>
+              <div className="bg-slate-100/60 dark:bg-white/3 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-200/50 dark:border-white/5 border-t border-slate-200/50 dark:border-white/5">
+                <MapIcon className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span>Adresses & Lieux</span>
               </div>
-            </button>
-          ))}
+              {addressMatches.map((addr, idx) => (
+                <button key={idx}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
+                  onMouseDown={e => {
+                    e.preventDefault();
+                    setQuery(addr.label); onChange(addr.label); setOpen(false);
+                  }}>
+                  <MapIcon className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <div className="truncate font-medium">{addr.label}</div>
+                    {addr.postcode && addr.city && (
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {addr.postcode} {addr.city}
+                      </div>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -2016,13 +2024,10 @@ export default function App() {
   const [focusedStation, setFocusedStation] = useState<Station | null>(null);
   const [stations, setStations] = useState<Station[]>([]);
   const [edges, setEdges] = useState<GraphEdge[]>([]);
-  const [stationFrom, setStationFrom] = useState("");
-  const [stationTo, setStationTo] = useState("");
-  const [addressFrom, setAddressFrom] = useState("");
-  const [addressTo, setAddressTo] = useState("");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
   const [departureTime, setDepartureTime] = useState("");
   const [showDepTime, setShowDepTime] = useState(false);
-  const [options, setOptions] = useState<RouteOption[] | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [routeDetail, setRouteDetail] = useState<RouteDetail | null>(null);
   const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
@@ -2036,26 +2041,6 @@ export default function App() {
   const [customHeight, setCustomHeight] = useState<number | null>(null);
   const hasDraggedRef = useRef(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  const [inputMode, setInputMode] = useState<InputMode>("address");
-
-  const from = inputMode === "address" ? addressFrom : stationFrom;
-  const to = inputMode === "address" ? addressTo : stationTo;
-
-  const setFrom = useCallback((val: string) => {
-    if (inputMode === "address") {
-      setAddressFrom(val);
-    } else {
-      setStationFrom(val);
-    }
-  }, [inputMode]);
-
-  const setTo = useCallback((val: string) => {
-    if (inputMode === "address") {
-      setAddressTo(val);
-    } else {
-      setStationTo(val);
-    }
-  }, [inputMode]);
   const [addressResult, setAddressResult] = useState<AddressRouteResponse | null>(null);
   const [selectedAddressOption, setSelectedAddressOption] = useState<AddressRouteOption | null>(null);
 
@@ -2169,10 +2154,9 @@ export default function App() {
   }, [sidebarView, loadNetworkInfo]);
 
   const reset = useCallback(() => {
-    setOptions(null);
     setRouteDetail(null);
     setAddressResult(null);
-    setSelectedAddressOption(null);  // ← ajouter
+    setSelectedAddressOption(null);
     setSelectedIdx(null);
     setError(null);
     setExpandedSteps(new Set());
@@ -2183,9 +2167,9 @@ export default function App() {
     if (!from || !to) return;
     setLoading(true);
     setError(null);
-    setOptions(null);
     setRouteDetail(null);
     setAddressResult(null);
+    setSelectedAddressOption(null);
     setSelectedIdx(null);
     setExpandedSteps(new Set());
     if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
@@ -2196,22 +2180,14 @@ export default function App() {
         return;
       }
 
-      if (inputMode === "address") {
-        const res = await api.addressRoute(from, to, departureTime || undefined);
-        setAddressResult(res);
-      } else {
-        setOptions(await api.routeOptions(from, to, departureTime || undefined, stations));
-      }
+      const res = await api.addressRoute(from, to, departureTime || undefined);
+      setAddressResult(res);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        setOptions([]);
-      } else {
-        setError("Aucun trajet trouvé. Vérifiez les stations ou adresses.");
-      }
+      setError("Aucun trajet trouvé. Vérifiez les stations ou adresses.");
     } finally {
       setLoading(false);
     }
-  }, [from, to, departureTime, backendOk, stations, inputMode]);
+  }, [from, to, departureTime, backendOk]);
 
   const selectOption = useCallback(async (idx: number) => {
     setSelectedIdx(idx);
@@ -2235,11 +2211,8 @@ export default function App() {
 
     // Construire un RouteDetail depuis les legs déjà simulés
     // pour réutiliser le même composant d'affichage que le mode station
-    const filteredLegs = opt.legs.filter((leg, idx) => {
-      if (idx === 0 && leg.edge_type === "walk" && opt.walk_to_first) return false;
-      if (idx === opt.legs.length - 1 && leg.edge_type === "walk" && opt.walk_from_last) return false;
-      return true;
-    });
+    // On filtre tous les segments de marche de opt.legs car ils ne contiennent pas la géométrie des rues (ils provoqueraient des tracés rectilignes).
+    const filteredLegs = opt.legs.filter(leg => leg.edge_type !== "walk");
 
     const allLegs = [
       ...(opt.walk_to_first ? [{
@@ -2307,75 +2280,66 @@ export default function App() {
 
     const doRefresh = async () => {
       try {
-        if (inputMode === "address") {
-          const res = await api.addressRoute(from, to, departureTime || undefined);
-          const opt = res.options.find(o => o.option_index === routeDetail.option_index);
-          if (opt) {
-            const filteredLegs = opt.legs.filter((leg, idx) => {
-              if (idx === 0 && leg.edge_type === "walk" && opt.walk_to_first) return false;
-              if (idx === opt.legs.length - 1 && leg.edge_type === "walk" && opt.walk_from_last) return false;
-              return true;
-            });
+        const res = await api.addressRoute(from, to, departureTime || undefined);
+        const opt = res.options.find(o => o.option_index === routeDetail.option_index);
+        if (opt) {
+          const filteredLegs = opt.legs.filter(leg => leg.edge_type !== "walk");
 
-            const allLegs = [
-              ...(opt.walk_to_first ? [{
-                edge_type: "walk",
-                line_name: "",
-                station_from: opt.walk_to_first.from_label,
-                station_to: opt.walk_to_first.to_label,
-                travel_seconds: opt.walk_to_first.duration_seconds,
-                wait_seconds: 0,
-                departure_time: opt.departure_time,
-                arrival_time: "",
-                direction: "",
-                intermediate_stations: [],
-                realtime_departures: [],
-                realtime_source: "STATIC",
-                stop_id_from: "",
-                stop_id_to: "",
-                line_id: "",
-                geometry: opt.walk_to_first.geometry,
-                distance_m: opt.walk_to_first.distance_m,
-              } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
-              ...filteredLegs,
-              ...(opt.walk_from_last ? [{
-                edge_type: "walk",
-                line_name: "",
-                station_from: opt.walk_from_last.from_label,
-                station_to: opt.walk_from_last.to_label,
-                travel_seconds: opt.walk_from_last.duration_seconds,
-                wait_seconds: 0,
-                departure_time: "",
-                arrival_time: opt.arrival_time,
-                direction: "",
-                intermediate_stations: [],
-                realtime_departures: [],
-                realtime_source: "STATIC",
-                stop_id_from: "",
-                stop_id_to: "",
-                line_id: "",
-                geometry: opt.walk_from_last.geometry,
-                distance_m: opt.walk_from_last.distance_m,
-              } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
-            ];
+          const allLegs = [
+            ...(opt.walk_to_first ? [{
+              edge_type: "walk",
+              line_name: "",
+              station_from: opt.walk_to_first.from_label,
+              station_to: opt.walk_to_first.to_label,
+              travel_seconds: opt.walk_to_first.duration_seconds,
+              wait_seconds: 0,
+              departure_time: opt.departure_time,
+              arrival_time: "",
+              direction: "",
+              intermediate_stations: [],
+              realtime_departures: [],
+              realtime_source: "STATIC",
+              stop_id_from: "",
+              stop_id_to: "",
+              line_id: "",
+              geometry: opt.walk_to_first.geometry,
+              distance_m: opt.walk_to_first.distance_m,
+            } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
+            ...filteredLegs,
+            ...(opt.walk_from_last ? [{
+              edge_type: "walk",
+              line_name: "",
+              station_from: opt.walk_from_last.from_label,
+              station_to: opt.walk_from_last.to_label,
+              travel_seconds: opt.walk_from_last.duration_seconds,
+              wait_seconds: 0,
+              departure_time: "",
+              arrival_time: opt.arrival_time,
+              direction: "",
+              intermediate_stations: [],
+              realtime_departures: [],
+              realtime_source: "STATIC",
+              stop_id_from: "",
+              stop_id_to: "",
+              line_id: "",
+              geometry: opt.walk_from_last.geometry,
+              distance_m: opt.walk_from_last.distance_m,
+            } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
+          ];
 
-            const steps = legsToStepsWithWalk(allLegs, stations);
+          const steps = legsToStepsWithWalk(allLegs, stations);
 
-            setRouteDetail(prev => prev ? {
-              option_index: opt.option_index,
-              duration_minutes: Math.round(opt.total_seconds / 60),
-              distance_km: opt.distance_km || 0,
-              co2_grams: opt.co2e_g || 0,
-              n_transfers: opt.legs.filter(l => l.edge_type === "transfer").length,
-              departure_time: formatIsoToTime(opt.departure_time),
-              arrival_time: formatIsoToTime(opt.arrival_time),
-              steps,
-              realtime_source: opt.realtime_source,
-            } : null);
-          }
-        } else {
-          const refreshed = await api.refresh(from, to, routeDetail.option_index, departureTime || undefined, stations);
-          setRouteDetail(prev => prev ? { ...refreshed, option_index: prev.option_index } : null);
+          setRouteDetail(prev => prev ? {
+            option_index: opt.option_index,
+            duration_minutes: Math.round(opt.total_seconds / 60),
+            distance_km: opt.distance_km || 0,
+            co2_grams: opt.co2e_g || 0,
+            n_transfers: opt.legs.filter(l => l.edge_type === "transfer").length,
+            departure_time: formatIsoToTime(opt.departure_time),
+            arrival_time: formatIsoToTime(opt.arrival_time),
+            steps,
+            realtime_source: opt.realtime_source,
+          } : null);
         }
       } catch {
         // Échec silencieux — on conserve l'état actuel
@@ -2386,7 +2350,7 @@ export default function App() {
     return () => {
       if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
     };
-  }, [routeDetail?.option_index, backendOk, inputMode, from, to, departureTime, stations]);
+  }, [routeDetail?.option_index, backendOk, from, to, departureTime, stations]);
 
   const swap = () => { const t = from; setFrom(to); setTo(t); };
   const toggleStep = (i: number) => setExpandedSteps(prev => {
@@ -2410,7 +2374,9 @@ export default function App() {
     };
   }, [stations]);
 
-  const selectedLines = options?.find(o => o.option_index === selectedIdx)?.lines ?? [];
+  const selectedLines = selectedAddressOption
+    ? selectedAddressOption.legs.filter(l => l.edge_type === "travel" && l.line_name).map(l => l.line_name)
+    : [];
 
   const routeLines = useMemo(() => {
     if (!routeDetail) return [];
@@ -2533,7 +2499,7 @@ export default function App() {
 
           {sidebarView === "search" && (
             <>
-              {!options && (
+              {!addressResult && (
                 <div className="space-y-1 pb-1">
                   <p className="text-s text-slate-500 dark:text-slate-400 leading-normal">
                     Go, Go, Paris'Go !
@@ -2543,10 +2509,9 @@ export default function App() {
               {/* Formulaire */}
               <div className="space-y-2.5 md:space-y-2">
                 <SmartInput
-                  value={from} onChange={v => { setFrom(v); if (options) reset(); }}
-                  placeholder="Station de départ" stations={deduplicatedStations}
+                  value={from} onChange={v => { setFrom(v); if (addressResult) reset(); }}
+                  placeholder="Départ (adresse ou station)" stations={deduplicatedStations}
                   icon={<div className="w-2 h-2 rounded-full bg-green-400" />}
-                  mode={inputMode} onModeChange={setInputMode}
                 />
                 <div className="flex items-center gap-2">
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
@@ -2556,10 +2521,9 @@ export default function App() {
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
                 </div>
                 <SmartInput
-                  value={to} onChange={v => { setTo(v); if (options) reset(); }}
-                  placeholder="Station d'arrivée" stations={deduplicatedStations}
+                  value={to} onChange={v => { setTo(v); if (addressResult) reset(); }}
+                  placeholder="Arrivée (adresse ou station)" stations={deduplicatedStations}
                   icon={<div className="w-2 h-2 rounded-full bg-red-400" />}
-                  mode={inputMode} onModeChange={setInputMode}
                 />
 
                 <div>
@@ -2572,28 +2536,6 @@ export default function App() {
                     <input type="time" value={departureTime} onChange={e => setDepartureTime(e.target.value)}
                       className="mt-1.5 w-full bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 md:py-2 md:px-3 text-base md:text-sm text-slate-900 dark:text-white outline-none focus:border-blue-500/50 transition-colors font-mono" />
                   )}
-                </div>
-
-                {/* Toggle mode station / adresse */}
-                <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#1a1e2b] rounded-lg">
-                  <button
-                    onClick={() => { setInputMode("address"); reset(); }}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${inputMode === "address"
-                      ? "bg-white dark:bg-[#1e2433] text-slate-900 dark:text-white shadow-sm"
-                      : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-                      }`}
-                  >
-                    Adresse
-                  </button>
-                  <button
-                    onClick={() => { setInputMode("station"); reset(); }}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${inputMode === "station"
-                      ? "bg-white dark:bg-[#1e2433] text-slate-900 dark:text-white shadow-sm"
-                      : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-                      }`}
-                  >
-                    Station
-                  </button>
                 </div>
                 <button onClick={search} disabled={!from || !to || loading}
                   className="w-full flex items-center justify-center gap-2.5 py-3.5 md:py-2.5 rounded-xl text-base md:text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#0066cc] dark:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
@@ -2611,27 +2553,10 @@ export default function App() {
               )}
 
               {/* Pas de résultats */}
-              {options !== null && options.length === 0 && !error && (
+              {addressResult !== null && addressResult.options.length === 0 && !error && (
                 <div className="text-center py-8">
                   <p className="text-slate-600 dark:text-slate-500 text-sm">Aucun trajet disponible</p>
-                  <p className="text-slate-600 text-xs mt-1">entre ces deux stations</p>
-                </div>
-              )}
-
-              {/* Liste des options */}
-              {options && options.length > 0 && !routeDetail && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                      {options.length} option{options.length > 1 ? "s" : ""}
-                    </span>
-                    <button onClick={reset} className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2">
-                      Effacer
-                    </button>
-                  </div>
-                  {options.map(opt => (
-                    <RouteOptionCard key={opt.option_index} opt={opt} selected={selectedIdx === opt.option_index} onClick={() => selectOption(opt.option_index)} />
-                  ))}
+                  <p className="text-slate-600 text-xs mt-1">entre ces deux adresses ou stations</p>
                 </div>
               )}
 
@@ -2642,7 +2567,7 @@ export default function App() {
                     <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                       {addressResult.options.length} option{addressResult.options.length > 1 ? "s" : ""}
                     </span>
-                    <button onClick={() => { reset(); setSelectedAddressOption(null); }}
+                    <button onClick={reset}
                       className="text-xs text-slate-500 hover:text-slate-300 transition-colors py-1 px-2">
                       Effacer
                     </button>

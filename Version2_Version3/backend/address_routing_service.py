@@ -152,17 +152,95 @@ def compute_address_route(
     if departure_time.tzinfo is None:
         departure_time = departure_time.replace(tzinfo=timezone.utc)
 
-    # --- 1. Géocodage ---
-    print(f"[ADDRESS ROUTING] Géocodage : '{origin_address}' → '{destination_address}'")
-    origin = geocode(origin_address)
-    if origin is None:
-        print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse de départ : '{origin_address}'")
-        return []
+    # --- 1. Résolution de l'origine (station ou adresse) ---
+    origin_nodes = find_nodes_by_station_name(graph, origin_address)
+    if origin_nodes:
+        node_data = graph.nodes[origin_nodes[0]]
+        origin = GeocodedAddress(
+            label=node_data["station_name"],
+            lat=node_data.get("lat", 0.0),
+            lon=node_data.get("lon", 0.0),
+            score=1.0,
+            city="Paris",
+            postcode="",
+        )
+        stations_near_origin = [
+            NearbyStation(
+                node_id=origin_nodes[0],
+                station_name=node_data["station_name"],
+                lat=node_data.get("lat", 0.0),
+                lon=node_data.get("lon", 0.0),
+                distance_m=0.0,
+                walk_leg=WalkLeg(
+                    from_label=node_data["station_name"],
+                    to_label=node_data["station_name"],
+                    from_lat=node_data.get("lat", 0.0),
+                    from_lon=node_data.get("lon", 0.0),
+                    to_lat=node_data.get("lat", 0.0),
+                    to_lon=node_data.get("lon", 0.0),
+                    distance_m=0.0,
+                    duration_seconds=0,
+                    geometry=[],
+                    source="haversine",
+                )
+            )
+        ]
+    else:
+        origin = geocode(origin_address)
+        if origin is None:
+            print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse de départ : '{origin_address}'")
+            return []
+        stations_near_origin = find_nearby_stations(
+            origin.lat, origin.lon, graph,
+            max_results=MAX_NEARBY_STATIONS,
+            radius_km=NEARBY_RADIUS_KM,
+            use_osrm=use_osrm,
+        )
 
-    destination = geocode(destination_address)
-    if destination is None:
-        print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse d'arrivée : '{destination_address}'")
-        return []
+    # --- 2. Résolution de la destination (station ou adresse) ---
+    dest_nodes = find_nodes_by_station_name(graph, destination_address)
+    if dest_nodes:
+        node_data = graph.nodes[dest_nodes[0]]
+        destination = GeocodedAddress(
+            label=node_data["station_name"],
+            lat=node_data.get("lat", 0.0),
+            lon=node_data.get("lon", 0.0),
+            score=1.0,
+            city="Paris",
+            postcode="",
+        )
+        stations_near_dest = [
+            NearbyStation(
+                node_id=dest_nodes[0],
+                station_name=node_data["station_name"],
+                lat=node_data.get("lat", 0.0),
+                lon=node_data.get("lon", 0.0),
+                distance_m=0.0,
+                walk_leg=WalkLeg(
+                    from_label=node_data["station_name"],
+                    to_label=node_data["station_name"],
+                    from_lat=node_data.get("lat", 0.0),
+                    from_lon=node_data.get("lon", 0.0),
+                    to_lat=node_data.get("lat", 0.0),
+                    to_lon=node_data.get("lon", 0.0),
+                    distance_m=0.0,
+                    duration_seconds=0,
+                    geometry=[],
+                    source="haversine",
+                )
+            )
+        ]
+    else:
+        destination = geocode(destination_address)
+        if destination is None:
+            print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse d'arrivée : '{destination_address}'")
+            return []
+        stations_near_dest = find_nearby_stations(
+            destination.lat, destination.lon, graph,
+            max_results=MAX_NEARBY_STATIONS,
+            radius_km=NEARBY_RADIUS_KM,
+            use_osrm=use_osrm,
+        )
 
     print(f"[ADDRESS ROUTING] {origin.label} ({origin.lat:.4f},{origin.lon:.4f})"
           f" → {destination.label} ({destination.lat:.4f},{destination.lon:.4f})")
@@ -170,7 +248,7 @@ def compute_address_route(
     options: list[AddressRouteOption] = []
     simulator = JourneySimulator(graph, graph_data)
 
-    # --- 2. Option 100% à pied si assez proche ---
+    # --- 3. Option 100% à pied si assez proche ---
     if is_walkable(origin.lat, origin.lon, destination.lat, destination.lon):
         walk_only = compute_walk_leg(
             origin.lat, origin.lon,
@@ -192,20 +270,6 @@ def compute_address_route(
         opt_walk.co2e_g = 0.0
         options.append(opt_walk)
         print(f"[ADDRESS ROUTING] Option à pied : {walk_only.duration_seconds // 60} min, {walk_only.distance_m:.0f} m")
-
-    # --- 3. Stations proches de chaque point ---
-    stations_near_origin = find_nearby_stations(
-        origin.lat, origin.lon, graph,
-        max_results=MAX_NEARBY_STATIONS,
-        radius_km=NEARBY_RADIUS_KM,
-        use_osrm=use_osrm,
-    )
-    stations_near_dest = find_nearby_stations(
-        destination.lat, destination.lon, graph,
-        max_results=MAX_NEARBY_STATIONS,
-        radius_km=NEARBY_RADIUS_KM,
-        use_osrm=use_osrm,
-    )
 
     if not stations_near_origin:
         print("[ADDRESS ROUTING] Aucune station dans le rayon de l'origine")
@@ -288,7 +352,7 @@ def compute_address_route(
                 walk_out_dist = walk_out.distance_m + diff_out
                 walk_out_dur = walk_duration_seconds(walk_out_dist)
 
-                walk_out_geom = list(walk_out.geometry)
+                walk_out_geom = list(reversed(walk_out.geometry))
                 if walk_out_geom:
                     walk_out_geom.insert(0, (end_lat, end_lon))
                 else:
