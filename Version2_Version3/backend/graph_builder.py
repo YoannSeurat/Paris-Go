@@ -47,6 +47,15 @@ from itertools import combinations, islice
 import networkx as nx
 import pandas as pd
 
+FORBIDDEN_EDGES = {
+    ("IDFM:463234",
+     "IDFM:463239",
+     "IDFM:C01380"),
+    ("IDFM:463239",
+     "IDFM:463234",
+     "IDFM:C01380")
+}
+
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
@@ -301,6 +310,10 @@ def build_line_edges(
     edge_info = extract_directed_edge_info(stop_times_df, trips_df)
 
     for (u, v, route_id, direction_id), info in edge_info.items():
+        print((u, v, route_id))
+        if (u, v, route_id) in FORBIDDEN_EDGES:
+            continue
+    
         node_u = make_node_id(u, route_id)
         node_v = make_node_id(v, route_id)
 
@@ -358,9 +371,6 @@ def _add_transfer_edges_for_station(graph: nx.DiGraph, node_list: list[str], tra
     from temporal_routing import haversine_distance, PEDESTRIAN_SPEED_MS
 
     for ni, nj in combinations(node_list, 2):
-        # Pas de correspondance entre deux nœuds de la même ligne
-        if graph.nodes[ni]["route_id"] == graph.nodes[nj]["route_id"]:
-            continue
 
         stop_i = graph.nodes[ni]["stop_id"]
         stop_j = graph.nodes[nj]["stop_id"]
@@ -457,6 +467,20 @@ def build_networkx_graph(
     # Arêtes de correspondance
     transfers_df = graph_data.get("transfers")
     build_transfer_edges(graph, transfers_df, transfer_time)
+    print(f"[GRAPH] Arcs totaux (travel + transfer) : {graph.number_of_edges()}")
+    for u, v, data in list(graph.edges(data=True)):
+        if data.get("edge_type") != "travel":
+            continue
+
+        station_u = graph.nodes[u].get("station_name")
+        station_v = graph.nodes[v].get("station_name")
+
+        if (
+            (station_u == "Porte d'Auteuil" and station_v == "Michel-Ange - Molitor")
+            or
+            (station_u == "Michel-Ange - Molitor" and station_v == "Porte d'Auteuil")
+        ):
+            graph.remove_edge(u, v)
     print(f"[GRAPH] Arcs totaux (travel + transfer) : {graph.number_of_edges()}")
 
     # Stocker les noms de lignes au niveau du graphe (lecture rapide)
