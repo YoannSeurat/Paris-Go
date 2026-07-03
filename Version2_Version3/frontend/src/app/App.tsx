@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import L from "leaflet";
+import { createRoot } from "react-dom/client";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -727,6 +728,241 @@ function createPinIcon(fillColor: string, isDarkMode = false): L.DivIcon {
   return L.divIcon({ html: svg, className: "", iconSize: [28, 36], iconAnchor: [14, 36] });
 }
 
+// ─── StationPopupContent ──────────────────────────────────────────────────────
+
+function StationPopupContent({
+  station,
+  rawStations,
+  trafficReports,
+  onSetDeparture,
+  onSetArrival,
+  isDarkMode,
+  map,
+}: {
+  station: Station;
+  rawStations: Station[];
+  trafficReports: TrafficReport[];
+  onSetDeparture?: (name: string) => void;
+  onSetArrival?: (name: string) => void;
+  isDarkMode?: boolean;
+  map?: L.Map;
+}) {
+  const [departures, setDepartures] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const lines = useMemo(() => {
+    const lSet = new Set<string>();
+    rawStations.forEach(s => {
+      if (s.name === station.name) {
+        s.lines?.forEach(l => lSet.add(l));
+      }
+    });
+    return Array.from(lSet).sort((a, b) => {
+      const numA = parseInt(a.replace(/\D/g, "")) || 99;
+      const numB = parseInt(b.replace(/\D/g, "")) || 99;
+      return numA - numB || a.localeCompare(b);
+    });
+  }, [station.name, rawStations]);
+
+  const isAccessible = useMemo(() => {
+    return rawStations.some(s => s.name === station.name && s.wheelchair_boarding === 1);
+  }, [station.name, rawStations]);
+
+  const accessibleLines = useMemo(() => {
+    return lines.filter(l => rawStations.some(s => s.name === station.name && s.lines?.includes(l) && s.wheelchair_boarding === 1));
+  }, [station.name, lines, rawStations]);
+
+  const stationReports = useMemo(() => {
+    return trafficReports.filter(r =>
+      r.impacted_objects.some(obj => {
+        if (obj.type === "line") {
+          return lines.includes(obj.name);
+        } else {
+          return obj.name.toLowerCase().includes(station.name.toLowerCase()) ||
+            station.name.toLowerCase().includes(obj.name.toLowerCase());
+        }
+      })
+    );
+  }, [station.name, lines, trafficReports]);
+
+  const fetchDepartures = useCallback(async () => {
+    setLoading(true);
+    try {
+      const platforms = rawStations.filter(s => s.name === station.name && s.stop_id);
+      const results = await Promise.all(
+        platforms.map(p =>
+          apiFetch<any[]>(`/api/realtime/departures?stop_id=${p.stop_id}`)
+            .then((list: any[]) => list.map(d => ({ ...d, line: p.lines?.[0] || d.line })))
+            .catch(() => [])
+        )
+      );
+      const flat = results.flat();
+      const sorted = flat.sort((a, b) => {
+        const tA = new Date(a.expected || a.aimed).getTime();
+        const tB = new Date(b.expected || b.aimed).getTime();
+        return tA - tB;
+      });
+      setDepartures(sorted);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [station.name, rawStations]);
+
+  useEffect(() => {
+    fetchDepartures();
+  }, [fetchDepartures]);
+
+  const groupedDepartures = useMemo(() => {
+    const groups: Record<string, any[]> = {};
+    departures.forEach(d => {
+      const line = d.line || "Métro";
+      if (!groups[line]) groups[line] = [];
+      groups[line].push(d);
+    });
+    return groups;
+  }, [departures]);
+
+  const getMinsRemaining = (expectedStr: string, aimedStr: string) => {
+    try {
+      const expected = new Date(expectedStr || aimedStr);
+      const diffMs = expected.getTime() - Date.now();
+      const mins = Math.max(0, Math.round(diffMs / (60 * 1000)));
+      return mins;
+    } catch {
+      return 0;
+    }
+  };
+
+  return (
+    <div className="p-3 text-slate-800 dark:text-slate-200 select-none text-xs font-sans max-h-[380px] overflow-y-auto no-scrollbar">
+      {/* Title */}
+      <div className="flex items-start justify-between gap-2 mb-2">
+        <div>
+          <h3 className="font-bold text-sm text-slate-900 dark:text-white leading-tight">
+            {station.name}
+          </h3>
+          <div className="flex items-center gap-1.5 mt-1">
+            <span className="text-[10px] text-slate-500 dark:text-slate-400">PMR :</span>
+            {isAccessible ? (
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[9px] font-semibold bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400">
+                <Accessibility className="w-2.5 h-2.5" /> Accessible
+                {accessibleLines.map(l => (
+                  <LineBadge key={l} line={l} size="sm" />
+                ))}
+              </span>
+            ) : (
+              <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-slate-100 dark:bg-slate-850 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-white/5">
+                Non accessible
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Transfers */}
+      {lines.length > 1 && (
+        <div className="mb-3 pt-2 border-t border-slate-100 dark:border-white/5">
+          <span className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Correspondances :</span>
+          <div className="flex flex-wrap gap-1">
+            {lines.map(l => (
+              <LineBadge key={l} line={l} size="sm" />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Action Buttons */}
+      <div className="grid grid-cols-2 gap-2 mb-3">
+        <button
+          onClick={() => {
+            onSetDeparture?.(station.name);
+            map?.closePopup();
+          }}
+          className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-green-500/20 bg-green-500/10 hover:bg-green-500/20 text-green-700 dark:text-green-400 transition-all font-semibold active:scale-95 cursor-pointer"
+        >
+          <Navigation2 className="w-3.5 h-3.5 rotate-45 text-green-500" />
+          <span>Départ</span>
+        </button>
+        <button
+          onClick={() => {
+            onSetArrival?.(station.name);
+            map?.closePopup();
+          }}
+          className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-red-500/20 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 transition-all font-semibold active:scale-95 cursor-pointer"
+        >
+          <MapIcon className="w-3.5 h-3.5 text-red-500" />
+          <span>Arrivée</span>
+        </button>
+      </div>
+
+      {/* Perturbations */}
+      {stationReports.length > 0 && (
+        <div className="mb-3 p-2 bg-amber-500/10 dark:bg-amber-500/5 border border-amber-500/20 rounded-xl space-y-1">
+          <div className="flex items-center gap-1.5 text-[10px] text-amber-700 dark:text-amber-400 font-bold">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>Perturbations ({stationReports.length})</span>
+          </div>
+          <div className="max-h-[80px] overflow-y-auto space-y-1.5 pr-1" style={{ scrollbarWidth: "thin" }}>
+            {stationReports.map((r, i) => (
+              <div key={i} className="text-[10px] leading-snug border-b border-amber-500/10 pb-1 last:border-0 last:pb-0">
+                <span className="text-slate-650 dark:text-slate-300">{r.title}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Next Departures */}
+      <div className="pt-2 border-t border-slate-100 dark:border-white/5">
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[10px] text-slate-500 dark:text-slate-400 uppercase tracking-wider font-bold">Prochains départs</span>
+          <button onClick={fetchDepartures} disabled={loading} className="text-slate-500 hover:text-slate-800 dark:hover:text-white transition-colors p-1">
+            <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+          </button>
+        </div>
+
+        {loading ? (
+          <div className="flex items-center justify-center gap-1.5 py-4 text-slate-500 dark:text-slate-400">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span>Chargement des horaires…</span>
+          </div>
+        ) : Object.keys(groupedDepartures).length === 0 ? (
+          <div className="text-center py-4 text-slate-500 dark:text-slate-400">
+            Aucun départ imminent trouvé
+          </div>
+        ) : (
+          <div className="space-y-3 max-h-[160px] overflow-y-auto pr-1" style={{ scrollbarWidth: "thin" }}>
+            {Object.entries(groupedDepartures).map(([line, list]) => (
+              <div key={line} className="space-y-1">
+                <div className="flex items-center gap-1.5 border-b border-slate-100 dark:border-white/5 pb-0.5">
+                  <LineBadge line={line} size="sm" />
+                </div>
+                <div className="space-y-1 pl-1">
+                  {list.slice(0, 4).map((d, i) => {
+                    const mins = getMinsRemaining(d.expected, d.aimed);
+                    return (
+                      <div key={i} className="flex items-center justify-between text-[11px] py-0.5">
+                        <span className="font-medium text-slate-900 dark:text-slate-200 truncate max-w-[170px]">
+                          {d.destination}
+                        </span>
+                        <span className="font-mono font-bold text-blue-600 dark:text-blue-400 shrink-0">
+                          {mins === 0 ? "à l'approche" : `${mins} min`}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ─── CustomMap ────────────────────────────────────────────────────────────────
 
 interface MapProps {
@@ -738,9 +974,24 @@ interface MapProps {
   addressResult?: AddressRouteResponse | null;
   isMobile?: boolean;
   focusedStation?: Station | null;
+  onSetDeparture?: (name: string) => void;
+  onSetArrival?: (name: string) => void;
+  trafficReports?: TrafficReport[];
 }
 
-function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkMode, isMobile, focusedStation }: MapProps) {
+function CustomMap({
+  route,
+  addressResult,
+  stations,
+  rawStations,
+  edges,
+  isDarkMode,
+  isMobile,
+  focusedStation,
+  onSetDeparture,
+  onSetArrival,
+  trafficReports = [],
+}: MapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const networkLayerRef = useRef<L.LayerGroup | null>(null);
@@ -750,6 +1001,55 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
   const [currentZoom, setCurrentZoom] = useState(14);
   const lastRouteSignatureRef = useRef<string>("");
   const hasCenteredRef = useRef(false);
+
+  const bindStationPopup = useCallback((marker: L.Layer, stationName: string, lat: number, lon: number) => {
+    marker.on("click", (e) => {
+      L.DomEvent.stopPropagation(e as any);
+      const map = mapRef.current;
+      if (!map) return;
+
+      // Close tooltip immediately on click
+      if ((marker as any).closeTooltip) {
+        (marker as any).closeTooltip();
+      }
+
+      // Center map exactly on station coordinate
+      map.setView([lat, lon], map.getZoom(), { animate: true });
+
+      // Track active station popup
+      (map as any).activePopupStationName = stationName;
+
+      const s: Station = { id: stationName, name: stationName, lat, lon };
+      const popupDiv = document.createElement("div");
+      const root = createRoot(popupDiv);
+      root.render(
+        <StationPopupContent
+          station={s}
+          rawStations={rawStations}
+          trafficReports={trafficReports}
+          onSetDeparture={onSetDeparture}
+          onSetArrival={onSetArrival}
+          isDarkMode={isDarkMode}
+          map={map}
+        />
+      );
+      L.popup({ className: "custom-leaflet-popup", minWidth: 380, maxWidth: 380, offset: [0, -4] })
+        .setLatLng([lat, lon])
+        .setContent(popupDiv)
+        .openOn(map);
+
+      map.on("popupclose", (closeEvent) => {
+        if (closeEvent.popup.getContent() === popupDiv) {
+          if ((map as any).activePopupStationName === stationName) {
+            (map as any).activePopupStationName = null;
+          }
+          setTimeout(() => {
+            try { root.unmount(); } catch (err) { }
+          }, 100);
+        }
+      });
+    });
+  }, [rawStations, trafficReports, onSetDeparture, onSetArrival, isDarkMode]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -889,7 +1189,14 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
           : "";
         const tooltipHtml = `<span style="display:inline-flex;align-items:center;gap:4px;">${badgesHtml}<span style="vertical-align:middle;">${s.name}${accessIcon}</span></span>`;
         marker.bindTooltip(tooltipHtml, { permanent: false, direction: "top", offset: [0, -4], className: "custom-tooltip" });
+        marker.on("tooltipopen", () => {
+          const map = mapRef.current;
+          if (map && (map as any).activePopupStationName === s.name) {
+            marker.closeTooltip();
+          }
+        });
       }
+      bindStationPopup(marker, s.name, s.lat, s.lon);
       marker.addTo(netLayer);
     });
     if (validStations.length > 0 && !hasCenteredRef.current) {
@@ -992,7 +1299,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
           ? `${stopName} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
           : stopName;
 
-        L.marker(coords, {
+        const marker = L.marker(coords, {
           icon: createStationIcon(
             step.line ? getLineBg(step.line) : "#94a3b8",
             false,
@@ -1000,14 +1307,21 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
           ),
           title: stopName,
           zIndexOffset: 200,
-        })
-          .bindTooltip(displayName, {
-            permanent: false,
-            direction: "top",
-            offset: [0, -6],
-            className: "custom-tooltip",
-          })
-          .addTo(routeLayer);
+        });
+        marker.bindTooltip(displayName, {
+          permanent: false,
+          direction: "top",
+          offset: [0, -6],
+          className: "custom-tooltip",
+        });
+        marker.on("tooltipopen", () => {
+          const map = mapRef.current;
+          if (map && (map as any).activePopupStationName === stopName) {
+            marker.closeTooltip();
+          }
+        });
+        bindStationPopup(marker, stopName, coords[0], coords[1]);
+        marker.addTo(routeLayer);
       });
     });
 
@@ -1098,7 +1412,42 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
       animate: true,
       duration: 1.5
     });
-  }, [focusedStation]);
+
+    const openPopupAfterFly = () => {
+      const popupDiv = document.createElement("div");
+      const root = createRoot(popupDiv);
+      root.render(
+        <StationPopupContent
+          station={focusedStation}
+          rawStations={rawStations}
+          trafficReports={trafficReports}
+          onSetDeparture={onSetDeparture}
+          onSetArrival={onSetArrival}
+          isDarkMode={isDarkMode}
+          map={map}
+        />
+      );
+      (map as any).activePopupStationName = focusedStation.name;
+
+      L.popup({ className: "custom-leaflet-popup", minWidth: 380, maxWidth: 380, offset: [0, -4] })
+        .setLatLng([focusedStation.lat, focusedStation.lon])
+        .setContent(popupDiv)
+        .openOn(map);
+
+      map.on("popupclose", (closeEvent) => {
+        if (closeEvent.popup.getContent() === popupDiv) {
+          if ((map as any).activePopupStationName === focusedStation.name) {
+            (map as any).activePopupStationName = null;
+          }
+          setTimeout(() => {
+            try { root.unmount(); } catch (err) { }
+          }, 100);
+        }
+      });
+    };
+
+    map.once("moveend", openPopupAfterFly);
+  }, [focusedStation, rawStations, trafficReports, onSetDeparture, onSetArrival, isDarkMode]);
 
   return <div ref={containerRef} style={{ width: "100%", height: "100%", background: isDarkMode ? "#0e1118" : "#f1f5f9", minHeight: 0 }} />;
 }
@@ -1869,7 +2218,7 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
     return (
       <button
         onClick={() => setIsExpanded(true)}
-        className="fixed md:absolute top-4 right-4 z-[1000] flex items-center gap-2 px-4 py-3 md:px-3 md:py-2 rounded-xl shadow-lg border text-base md:text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-white/85 border-slate-200 hover:bg-white text-slate-800 dark:bg-slate-900/85 dark:border-white/10 dark:text-slate-200 dark:hover:bg-slate-900/95"
+        className="fixed md:absolute top-4 right-4 z-[1000] flex items-center gap-2 px-4 py-3 md:px-3 md:py-2 rounded-xl shadow-lg border text-white md:text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-[#FF639C]/60 border-[#FF639C]/50 hover:bg-[#FF639C]/75 dark:text-slate-200"
         style={{ backdropFilter: "blur(8px)" }}
       >
         {hasDisruptions ? (() => {
@@ -2470,7 +2819,7 @@ export default function App() {
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b shrink-0 border-slate-200 dark:border-white/8">
           <div className="flex items-center gap-2.5">
-            {isDarkMode ? (<img src="/logo_dark.png" alt="Paris'Go Logo" className="w-32" />) : (<img src="/logo.png" alt="Paris'Go Logo" className="w-32" />)}
+            {isDarkMode ? (<img src="/logo_dark.png" alt="Paris'Go Logo" className="w-32 h-8 object-contain" />) : (<img src="/logo.png" alt="Paris'Go Logo" className="w-32 h-8 object-contain" />)}
           </div>
           <div className="flex items-center gap-0.5">
             <button onClick={() => setSidebarView("search")}
@@ -2483,7 +2832,7 @@ export default function App() {
             <button onClick={() => setIsDarkMode(!isDarkMode)}
               className="p-2.5 md:p-1.5 rounded-md transition-colors text-slate-600 dark:text-slate-500 hover:text-slate-900 dark:text-white hover:bg-slate-200 dark:hover:bg-white/10"
               title={isDarkMode ? "Thème clair" : "Thème sombre"}>
-              {isDarkMode ? <Sun className="w-5 h-5 text-yellow-500" /> : <Moon className="w-5 h-5 md:w-4 md:h-4" />}
+              {isDarkMode ? <Sun className="w-5 h-5 md:w-4 md:h-4 text-yellow-500" /> : <Moon className="w-5 h-5 md:w-4 md:h-4" />}
             </button>
           </div>
         </div>
@@ -2538,7 +2887,7 @@ export default function App() {
                   )}
                 </div>
                 <button onClick={search} disabled={!from || !to || loading}
-                  className="w-full flex items-center justify-center gap-2.5 py-3.5 md:py-2.5 rounded-xl text-base md:text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#0066cc] dark:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
+                  className="w-full flex items-center justify-center gap-2.5 py-3.5 md:py-2.5 rounded-xl text-base md:text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#FF639C]/65 dark:bg-[#FF9FC2]/85 dark:text-black disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
                   {loading ? <Loader2 className="w-5 h-5 md:w-4 md:h-4 animate-spin" /> : <Search className="w-5 h-5 md:w-4 md:h-4" />}
                   {loading ? "Recherche…" : "Rechercher"}
                 </button>
@@ -2628,10 +2977,9 @@ export default function App() {
                   {/* Étapes */}
                   <div className="bg-slate-100 dark:bg-[#1a1e2b] rounded-xl border border-slate-200 dark:border-white/8 px-4 pt-3 pb-1">
 
-                    {routeDetail.steps.map((step, i) => {
-                      // const hideFromStation = i > 0 && step.from_station === routeDetail.steps[i - 1].from_station;
+                    {routeDetail.steps.filter(step => !(step.type === "transfer" && step.duration_minutes === 0)).map((step, i, filteredList) => {
                       return (
-                        <RouteStepItem key={i} step={step} isLast={i === routeDetail.steps.length - 1}
+                        <RouteStepItem key={i} step={step} isLast={i === filteredList.length - 1}
                           expanded={expandedSteps.has(i)} onToggle={() => toggleStep(i)} hideFromStation={false}
                           isStationAccessible={isStationAccessible} />
                       );
@@ -2663,7 +3011,19 @@ export default function App() {
         className="absolute inset-0 md:relative md:h-auto md:flex-1 z-0"
       >
         <MapStationSearch stations={deduplicatedStations} onSelect={setFocusedStation} />
-        <CustomMap focusedStation={focusedStation} route={routeDetail} addressResult={addressResult} stations={deduplicatedStations} rawStations={stations} edges={edges} isDarkMode={isDarkMode} isMobile={isMobile} />
+        <CustomMap
+          focusedStation={focusedStation}
+          route={routeDetail}
+          addressResult={addressResult}
+          stations={deduplicatedStations}
+          rawStations={stations}
+          edges={edges}
+          isDarkMode={isDarkMode}
+          isMobile={isMobile}
+          onSetDeparture={setFrom}
+          onSetArrival={setTo}
+          trafficReports={trafficReports}
+        />
 
         {/* Widget d'informations trafic */}
         <TrafficReportsWidget reports={trafficReports} />
