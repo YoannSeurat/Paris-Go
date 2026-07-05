@@ -1009,6 +1009,7 @@ function CustomMap({
   const [mapReady, setMapReady] = useState(false);
   const [currentZoom, setCurrentZoom] = useState(14);
   const lastRouteSignatureRef = useRef<string>("");
+  const lastSearchSignatureRef = useRef<string>("");
   const hasCenteredRef = useRef(false);
   const lastFocusedStationIdRef = useRef<string | null>(null);
 
@@ -1237,6 +1238,60 @@ function CustomMap({
     // Aucun itinéraire métro
     if (!route) {
       lastRouteSignatureRef.current = "";
+      const firstOpt = addressResult?.options?.[0];
+      if (firstOpt) {
+        const searchSignature = `${addressResult.origin_address}-${addressResult.destination_address}`;
+        const searchChanged = searchSignature !== lastSearchSignatureRef.current;
+        lastSearchSignatureRef.current = searchSignature;
+
+        const originCoords: L.LatLngTuple = [firstOpt.origin_lat, firstOpt.origin_lon];
+        const originLabel = firstOpt.origin_label || addressResult.origin_address || "";
+        const destCoords: L.LatLngTuple = [firstOpt.destination_lat, firstOpt.destination_lon];
+        const destLabel = firstOpt.destination_label || addressResult.destination_address || "";
+
+        // Origin Pin
+        L.marker(originCoords, {
+          icon: createPinIcon("#22c55e", isDarkMode),
+          title: originLabel,
+          zIndexOffset: 1000,
+        })
+          .bindTooltip(originLabel, {
+            permanent: false,
+            direction: "top",
+            className: "custom-tooltip",
+          })
+          .addTo(routeLayer);
+
+        // Destination Pin
+        L.marker(destCoords, {
+          icon: createPinIcon("#f97316", isDarkMode),
+          title: destLabel,
+          zIndexOffset: 1000,
+        })
+          .bindTooltip(destLabel, {
+            permanent: false,
+            direction: "top",
+            className: "custom-tooltip",
+          })
+          .addTo(routeLayer);
+
+        if (searchChanged) {
+          const bounds = L.latLngBounds([originCoords, destCoords]);
+          const paddingTL: L.PointExpression = [40, 40];
+          const paddingBR: L.PointExpression = isMobile
+            ? [40, window.innerHeight * 0.45]
+            : [40, 40];
+
+          map.fitBounds(bounds, {
+            paddingTopLeft: paddingTL,
+            paddingBottomRight: paddingBR,
+            maxZoom: 15,
+            animate: true,
+          });
+        }
+      } else {
+        lastSearchSignatureRef.current = "";
+      }
       return;
     }
 
