@@ -17,6 +17,9 @@ CACHE_META_FILE = os.path.join(DATA_DIR, "gtfs_meta.json")
 GRAPH_PICKLE = os.path.join(DATA_DIR, "transit_graph.pkl")
 GRAPH_META = os.path.join(DATA_DIR, "transit_graph_meta.json")
 ACCEPTED_ROUTE_TYPES = {1, 2, 12}
+# Pour route_type 2 (train), seuls les RER A–E sont conservés.
+# Les Transiliens (H, J, K, L, N, P, R, U, V) et TER sont exclus.
+RER_SHORT_NAMES = {"A", "B", "C", "D", "E"}
 
 CACHE_FALLBACK_MESSAGE = "  Téléchargement échoué — utilisation du cache existant."
 DEFAULT_TRANSFER_TIME = 120

@@ -7,6 +7,7 @@ depuis l'API PRIM d'Île-de-France Mobilités.
 
 import time
 import re
+import html as html_module
 import threading
 from typing import Dict, List, Set, Tuple, Any
 import requests
@@ -15,7 +16,10 @@ from config import API_KEY
 
 # Configuration du cache
 CACHE_TTL_SECONDS = 300  # 5 minutes
-LINE_REPORTS_URL = "https://prim.iledefrance-mobilites.fr/marketplace/v2/navitia/commercial_modes/commercial_mode:Metro/line_reports"
+LINE_REPORTS_URLS = [
+    "https://prim.iledefrance-mobilites.fr/marketplace/v2/navitia/commercial_modes/commercial_mode:Metro/line_reports",
+    "https://prim.iledefrance-mobilites.fr/marketplace/v2/navitia/commercial_modes/commercial_mode:RapidTransit/line_reports",
+]
 
 # Cache global thread-safe
 _cache_data: List[Dict[str, Any]] = []
@@ -23,16 +27,47 @@ _cache_expires_at: float = 0.0
 _cache_lock = threading.Lock()
 
 
+# Phrases boilerplate SNCF/IDFM à supprimer des messages de perturbation
+_BOILERPLATE_PATTERNS: list[re.Pattern] = [
+    # Conseils de préparation de trajet
+    re.compile(
+        r"Pour pr[\u00e9e]parer votre trajet.*?appli de mobilit[\u00e9e]\.",
+        re.DOTALL | re.IGNORECASE,
+    ),
+    # Lien vers le fil X / Twitter
+    re.compile(
+        r"Pour plus d.informations sur cette perturbation,\s*consultez le fil X[^.]*\.",
+        re.IGNORECASE,
+    ),
+    # Référence aux horaires la veille à 17h (avec ou sans point final / guillemet)
+    re.compile(
+        r'Retrouvez les horaires des trains qui circuleront la veille[^"]*("[^"]*")?',
+        re.IGNORECASE,
+    ),
+    # Ligne "Motif :" jusqu'à la fin de ligne ou point
+    re.compile(
+        r"Motif\s*:\s*[^\n]+",
+        re.IGNORECASE,
+    ),
+]
+
+
 def clean_html(text: str) -> str:
-    """Nettoie le texte contenant du HTML simple pour le convertir en texte brut."""
+    """Nettoie le texte HTML en texte lisible et retire les phrases boilerplate SNCF."""
     if not text:
         return ""
-    # Remplacer les balises <br> par des sauts de ligne
+    # 1. Remplacer les balises <br> par des sauts de ligne
     text = re.sub(r"<br\s*/?>", "\n", text)
-    # Supprimer toutes les autres balises HTML
+    # 2. Supprimer toutes les autres balises HTML
     text = re.sub(r"<[^>]+>", "", text)
-    # Remplacer les entités courantes
-    text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+    # 3. Décoder toutes les entités HTML (&#233; → é, &amp; → &, etc.)
+    text = html_module.unescape(text)
+    # 4. Supprimer les phrases boilerplate récurrentes
+    for pattern in _BOILERPLATE_PATTERNS:
+        text = pattern.sub("", text)
+    # 5. Normaliser les espaces / sauts de ligne multiples
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
@@ -120,12 +155,18 @@ def get_traffic_reports(graph_data: Dict[str, Any]) -> List[Dict[str, Any]]:
     }
 
     try:
-        print("[TRAFFIC SERVICE] Appel de l'API PRIM line_reports...")
-        response = requests.get(LINE_REPORTS_URL, headers=headers, params=params, timeout=15)
+        print("[TRAFFIC SERVICE] Appel de l'API PRIM line_reports (Métro + RER)...")
 
-        if response.status_code == 200:
-            payload = response.json()
-            disruptions = payload.get("disruptions", [])
+        all_disruptions: List[Dict[str, Any]] = []
+        for url in LINE_REPORTS_URLS:
+            resp = requests.get(url, headers=headers, params=params, timeout=15)
+            if resp.status_code == 200:
+                all_disruptions.extend(resp.json().get("disruptions", []))
+            else:
+                print(f"[TRAFFIC SERVICE] Erreur API PRIM ({resp.status_code}) pour {url}")
+
+        if all_disruptions:
+            disruptions = all_disruptions
             filtered_reports = []
 
             for disruption in disruptions:
@@ -200,11 +241,11 @@ def get_traffic_reports(graph_data: Dict[str, Any]) -> List[Dict[str, Any]]:
             with _cache_lock:
                 _cache_data = filtered_reports
                 _cache_expires_at = time.monotonic() + CACHE_TTL_SECONDS
-                print(f"[TRAFFIC SERVICE] Cache mis à jour avec {len(filtered_reports)} alertes métro.")
+                print(f"[TRAFFIC SERVICE] Cache mis à jour avec {len(filtered_reports)} alertes (Métro + RER).")
 
             return filtered_reports
         else:
-            print(f"[TRAFFIC SERVICE] Erreur de l'API PRIM ({response.status_code})")
+            print("[TRAFFIC SERVICE] Aucune perturbation reçue des APIs PRIM.")
     except Exception as exc:
         print(f"[TRAFFIC SERVICE] Exception lors de l'appel de l'API : {exc}")
 

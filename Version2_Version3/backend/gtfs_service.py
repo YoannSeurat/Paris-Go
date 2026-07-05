@@ -8,7 +8,7 @@ import pandas as pd
 import requests
 
 from config import CACHE_FALLBACK_MESSAGE, CACHE_META_FILE, DATA_DIR, FILES_TO_LOAD, GTFS_URL, OPTIONAL_FILES_TO_LOAD
-from config import ACCEPTED_ROUTE_TYPES
+from config import ACCEPTED_ROUTE_TYPES, RER_SHORT_NAMES
 
 
 def ensure_cache_dir():
@@ -114,13 +114,17 @@ def download_gtfs() -> dict | None:
 
 
 def clean_gtfs_data(dataframes: dict) -> dict:
-    print(" Nettoyage des données GTFS pour ne conserver que le métro...")
+    print(" Nettoyage des données GTFS — métro + RER A-E uniquement (Transilien & TER exclus)...")
     cleaned = {}
-    
-    # 1. Routes de métro (route_type = 1)
+
+    # 1. Routes : métro (type 1) + RER A–E uniquement (type 2/12 avec short_name dans RER_SHORT_NAMES)
     if "routes" in dataframes:
         routes = dataframes["routes"]
         transit_routes = routes[routes["route_type"].isin(ACCEPTED_ROUTE_TYPES)]
+        # Parmi les trains (type 2/12), exclure Transilien et TER : garder seulement RER A–E
+        is_train = transit_routes["route_type"].isin({2, 12})
+        is_rer   = transit_routes["route_short_name"].isin(RER_SHORT_NAMES)
+        transit_routes = transit_routes[~is_train | is_rer]
         cleaned["routes"] = transit_routes
         metro_route_ids = set(transit_routes["route_id"])
     else:
@@ -243,8 +247,12 @@ def process_graph_data(gtfs_data: dict) -> dict | None:
     calendar_dates = gtfs_data.get("calendar_dates")
 
     metro_routes = routes[routes["route_type"].isin(ACCEPTED_ROUTE_TYPES)]
+    # Parmi les trains (type 2/12), garder uniquement les RER A–E
+    is_train = metro_routes["route_type"].isin({2, 12})
+    is_rer   = metro_routes["route_short_name"].isin(RER_SHORT_NAMES)
+    metro_routes = metro_routes[~is_train | is_rer]
     metro_route_ids = set(metro_routes["route_id"])
-    print(f"{len(metro_routes)} lignes identifiées (métro + RER).")
+    print(f"{len(metro_routes)} lignes identifiées (métro + RER A-E).")
 
     metro_trips = trips[trips["route_id"].isin(metro_route_ids)]
     metro_trip_ids = set(metro_trips["trip_id"])

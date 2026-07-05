@@ -1221,7 +1221,7 @@ function CustomMap({
         animate: false
       });
       const zoom = isMobile ? 1 : 2;
-      const panY = isMobile ? -500 : -150;
+      const panY = isMobile ? -500 : -700;
       map.setZoom(map.getZoom() + zoom, { animate: false });
       map.panBy([0, panY], { animate: false });
     }
@@ -1477,10 +1477,13 @@ function CustomMap({
 function LineBadge({ line, size = "sm" }: { line: string; size?: "sm" | "md" | "lg" }) {
   const { bg, text } = getLineColor(line);
   const label = lineKey(line);
+  // Les RER ont un label d'une seule lettre majuscule A–E → carré aux coins arrondis
+  const isRer = /^[A-E]$/.test(label);
+  const shape = isRer ? "rounded-md" : "rounded-full";
   const cls = size === "lg" ? "w-8 h-8 text-sm" : size === "md" ? "w-6 h-6 text-xs" : "w-5 h-5 text-[10px]";
   return (
     <span
-      className={`select-none inline-flex items-center justify-center font-bold rounded-full shrink-0 leading-none ${cls}`}
+      className={`select-none inline-flex items-center justify-center font-bold ${shape} shrink-0 leading-none ${cls}`}
       style={{
         backgroundColor: bg,
         color: text,
@@ -2192,10 +2195,11 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
   const [selectedLine, setSelectedLine] = useState<string | null>(null);
 
   const metroLines = ["1", "2", "3", "3b", "4", "5", "6", "7", "7b", "8", "9", "10", "11", "12", "13", "14"];
+  const rerLines = ["A", "B", "C", "D", "E"];
 
   const reportsByLine = useMemo(() => {
     const map: Record<string, TrafficReport[]> = {};
-    metroLines.forEach(line => {
+    [...metroLines, ...rerLines].forEach(line => {
       map[line] = reports.filter(r =>
         r.impacted_objects.some(obj => obj.type === "line" && obj.name === line)
       );
@@ -2275,7 +2279,7 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
       <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200/80 dark:border-white/10">
         <div className="flex items-center gap-1.5 text-slate-800 dark:text-white">
           <Info className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-          <span className="font-bold text-sm">Info Trafic Métro</span>
+          <span className="font-bold text-sm">Info Trafic Métro &amp; RER</span>
         </div>
         <button
           onClick={() => {
@@ -2290,36 +2294,70 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
 
       {/* Grid of Lines */}
       <div className="p-3 border-b border-slate-200/60 dark:border-white/5">
-        <div className="grid grid-cols-4 md:grid-cols-6 gap-2">
-          {metroLines.map(line => {
-            const status = getLineStatus(line);
-            const isSelected = selectedLine === line;
-            return (
-              <button
-                key={line}
-                onClick={() => setSelectedLine(isSelected ? null : line)}
-                className={`relative flex items-center justify-center p-2.5 md:p-1 rounded-lg border transition-all cursor-pointer ${isSelected
-                  ? "bg-blue-600/10 border-blue-500/50 dark:bg-blue-500/10 dark:border-blue-400/50 ring-1 ring-blue-500/30"
-                  : "bg-white/50 border-slate-200 hover:bg-white/80 hover:border-slate-300 dark:bg-slate-800/40 dark:border-white/5 dark:hover:bg-slate-800/80"
-                  }`}
-              >
-                <LineBadge line={line} size="sm" />
-                {status === "delay" && (
-                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 border border-white dark:border-slate-900 rounded-full" />
-                )}
-                {status === "interrupted" && (
-                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border border-white dark:border-slate-900 rounded-full" />
-                )}
-              </button>
-            );
-          })}
+        <div className="space-y-2">
+          {/* Métro */}
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5 px-0.5">Métro</p>
+            <div className="grid grid-cols-4 md:grid-cols-8 gap-1.5">
+              {metroLines.map(line => {
+                const status = getLineStatus(line);
+                const isSelected = selectedLine === line;
+                return (
+                  <button
+                    key={line}
+                    onClick={() => setSelectedLine(isSelected ? null : line)}
+                    className={`relative flex items-center justify-center p-2.5 md:p-1.5 rounded-lg border transition-all cursor-pointer ${isSelected
+                      ? "bg-blue-600/10 border-blue-500/50 dark:bg-blue-500/10 dark:border-blue-400/50 ring-1 ring-blue-500/30"
+                      : "bg-white/50 border-slate-200 hover:bg-white/80 hover:border-slate-300 dark:bg-slate-800/40 dark:border-white/5 dark:hover:bg-slate-800/80"
+                      }`}
+                  >
+                    <LineBadge line={line} size="sm" />
+                    {status === "delay" && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 border border-white dark:border-slate-900 rounded-full" />
+                    )}
+                    {status === "interrupted" && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border border-white dark:border-slate-900 rounded-full" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {/* RER */}
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5 px-0.5">RER</p>
+            <div className="grid grid-cols-5 gap-1.5">
+              {rerLines.map(line => {
+                const status = getLineStatus(line);
+                const isSelected = selectedLine === line;
+                return (
+                  <button
+                    key={line}
+                    onClick={() => setSelectedLine(isSelected ? null : line)}
+                    className={`relative flex items-center justify-center p-2.5 md:p-1.5 rounded-lg border transition-all cursor-pointer ${isSelected
+                      ? "bg-blue-600/10 border-blue-500/50 dark:bg-blue-500/10 dark:border-blue-400/50 ring-1 ring-blue-500/30"
+                      : "bg-white/50 border-slate-200 hover:bg-white/80 hover:border-slate-300 dark:bg-slate-800/40 dark:border-white/5 dark:hover:bg-slate-800/80"
+                      }`}
+                  >
+                    <LineBadge line={line} size="sm" />
+                    {status === "delay" && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 border border-white dark:border-slate-900 rounded-full" />
+                    )}
+                    {status === "interrupted" && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border border-white dark:border-slate-900 rounded-full" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
         {selectedLine && (
           <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-1">
             <span>Filtre : Ligne {selectedLine}</span>
             <button
               onClick={() => setSelectedLine(null)}
-              className="text-blue-600 dark:text-blue-400 hover:underline"
+              className="text-[13px] text-blue-600 dark:text-blue-400 hover:underline"
             >
               Afficher tout
             </button>
