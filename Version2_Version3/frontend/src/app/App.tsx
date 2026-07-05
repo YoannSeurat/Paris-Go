@@ -4,11 +4,13 @@ import {
   Search, Navigation2, Clock, Leaf, AlertCircle,
   WifiOff, RefreshCw, ArrowLeftRight,
   Loader2, ChevronDown, ChevronUp, Network, Map as MapIcon,
-  ArrowRight, X, Info, Train, Sun, Moon,
+  X, Info, Train, Sun, Moon,
   AlertTriangle, CheckCircle2,
-  ChevronLeft, ChevronRight
+  ChevronLeft, ChevronRight, Accessibility
 } from "lucide-react";
+import { renderToStaticMarkup } from "react-dom/server";
 import L from "leaflet";
+import { createRoot } from "react-dom/client";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -34,7 +36,14 @@ const LINE_COLORS: Record<string, { bg: string; text: string }> = {
   "12": { bg: "#00814F", text: "#ffffff" },
   "13": { bg: "#98D4E2", text: "#1a1a1a" },
   "14": { bg: "#662483", text: "#ffffff" },
+  "A": { bg: "#E2001A", text: "#ffffff" },
+  "B": { bg: "#7BA4DB", text: "#ffffff" },
+  "C": { bg: "#F3A429", text: "#1a1a1a" },
+  "D": { bg: "#00814F", text: "#ffffff" },
+  "E": { bg: "#C04191", text: "#ffffff" },
 };
+
+
 
 function lineKey(line: string) {
   return line.replace(/^(Métro|Metro|M|RER|Bus)\s*/i, "").trim();
@@ -53,6 +62,7 @@ interface Station {
   lon: number;
   lines?: string[];
   stop_id?: string;
+  wheelchair_boarding?: number;
 }
 
 interface GraphEdge {
@@ -93,6 +103,7 @@ interface RealtimeDeparture {
   time: string;
   delay_minutes: number;
   platform?: string;
+  source?: string;
 }
 
 interface BackendLeg {
@@ -109,7 +120,7 @@ interface BackendLeg {
   wait_seconds: number;
   travel_seconds: number;
   intermediate_stations: string[];
-  realtime_departures: { line: string; destination: string; expected: string; aimed: string }[];
+  realtime_departures: { line: string; destination: string; expected: string; aimed: string; source?: string }[];
   realtime_source: string;
 }
 
@@ -131,6 +142,8 @@ interface RouteStep {
   lon?: number;
   destination?: string;
   realtime_source?: string;
+  wheelchair_boarding?: number;
+  to_station_wheelchair_boarding?: number;
 }
 
 interface RouteDetail {
@@ -160,7 +173,7 @@ interface WalkLegData {
   from_label: string;
   to_label: string;
   from_lat: number; from_lon: number;
-  to_lat: number;   to_lon: number;
+  to_lat: number; to_lon: number;
   distance_m: number;
   duration_seconds: number;
   geometry: [number, number][];
@@ -184,6 +197,8 @@ interface AddressRouteOption {
   legs: BackendLeg[];
   walk_from_last: WalkLegData | null;
   distance_walk_m: number;
+  distance_km?: number;
+  co2e_g?: number;
   realtime_source: string;
 }
 
@@ -240,6 +255,7 @@ interface BackendStationNode {
   stop_id: string;
   lat?: number;
   lon?: number;
+  wheelchair_boarding: number;
 }
 
 interface BackendEdge {
@@ -292,7 +308,12 @@ function parseRealtimeDeparture(dep: any): RealtimeDeparture {
   } catch {
     timeStr = "--:--";
   }
-  return { destination: dep.destination || "", time: timeStr, delay_minutes: delayMinutes };
+  return {
+    destination: dep.destination || "",
+    time: timeStr,
+    delay_minutes: delayMinutes,
+    source: dep.source,
+  };
 }
 
 function formatIsoToTime(isoStr?: string): string | undefined {
@@ -361,52 +382,65 @@ function legsToSteps(legs: BackendLeg[], stations: Station[]): RouteStep[] {
 // Comme legsToSteps mais gère les legs walk avec geometry déjà présente
 // (utilisé pour le mode adresse où la géométrie vient de l'API walking)
 function legsToStepsWithWalk(
-    legs: (BackendLeg & { geometry?: [number,number][]; distance_m?: number })[],
-    stations: Station[]
-  ): RouteStep[] {
-    const coordsByName: Record<string, [number, number]> = {};
-    stations.forEach(s => {
-      if (s.name && s.lat && s.lon) coordsByName[s.name] = [s.lat, s.lon];
-    });
-    const getCoords = (name: string): [number, number] => coordsByName[name] ?? [0, 0];
+  legs: (BackendLeg & { geometry?: [number, number][]; distance_m?: number })[],
+  stations: Station[]
+): RouteStep[] {
+  const coordsByName: Record<string, [number, number]> = {};
+  const coordsByStopId: Record<string, [number, number]> = {};
+  stations.forEach(s => {
+    if (s.name && s.lat && s.lon) coordsByName[s.name] = [s.lat, s.lon];
+    if (s.stop_id && s.lat && s.lon) coordsByStopId[s.stop_id] = [s.lat, s.lon];
+  });
+  const getCoords = (name: string): [number, number] => coordsByName[name] ?? [0, 0];
 
-    return legs.map((leg): RouteStep => {
-      const type: RouteStep["type"] =
-        leg.edge_type === "transfer" ? "transfer"
-        : leg.edge_type === "walk"   ? "walk"
-        : "transit";
+  const filteredLegs = legs.filter(leg => !(leg.edge_type === "walk" && leg.travel_seconds === 0));
 
-      // Pour les legs walk du mode adresse : géométrie déjà fournie par walking_service
-      let geometry: [number, number][] | undefined;
-      if ((leg as any).geometry && (leg as any).geometry.length >= 2) {
-        geometry = (leg as any).geometry;
-      } else {
-        const allNames = [leg.station_from, ...leg.intermediate_stations, leg.station_to];
-        const pts = allNames.map(getCoords).filter(([lat, lon]) => lat !== 0 || lon !== 0);
-        geometry = pts.length >= 2 ? pts : undefined;
-      }
+  return filteredLegs.map((leg): RouteStep => {
+    const type: RouteStep["type"] =
+      leg.edge_type === "transfer" ? "transfer"
+        : leg.edge_type === "walk" ? "walk"
+          : "transit";
 
-      return {
-        type,
-        line: leg.line_name || undefined,
-        from_station: leg.station_from,
-        to_station: leg.station_to,
-        duration_minutes: Math.round(leg.travel_seconds / 60),
-        departure_time: formatIsoToTime(leg.departure_time),
-        arrival_time: formatIsoToTime(leg.arrival_time),
-        wait_minutes: leg.wait_seconds > 0 ? Math.round(leg.wait_seconds / 60) : undefined,
-        n_stops: leg.intermediate_stations.length + 1,
-        stops: type === "transit" ? [leg.station_from, ...leg.intermediate_stations, leg.station_to] : undefined,
-        destination: leg.direction || undefined,
-        geometry,
-        distance_km: (leg as any).distance_m ? (leg as any).distance_m / 1000 : undefined,
-        realtime_departures: leg.realtime_departures?.length > 0
-          ? leg.realtime_departures.map(parseRealtimeDeparture)
-          : undefined,
-        realtime_source: leg.realtime_source,
-      };
-    });
-  }
+    // Pour les legs walk du mode adresse : géométrie déjà fournie par walking_service
+    let geometry: [number, number][] | undefined;
+    if ((leg as any).geometry && (leg as any).geometry.length >= 2) {
+      geometry = (leg as any).geometry;
+    } else {
+      const fromCoords = coordsByStopId[leg.stop_id_from] ?? getCoords(leg.station_from);
+      const toCoords = coordsByStopId[leg.stop_id_to] ?? getCoords(leg.station_to);
+
+      const pts: [number, number][] = [fromCoords];
+      leg.intermediate_stations.forEach(name => {
+        const c = getCoords(name);
+        if (c[0] !== 0 || c[1] !== 0) pts.push(c);
+      });
+      pts.push(toCoords);
+
+      const validGeometry = pts.filter(([lat, lon]) => lat !== 0 || lon !== 0);
+      geometry = validGeometry.length >= 2 ? validGeometry : undefined;
+    }
+
+    return {
+      type,
+      line: leg.line_name || undefined,
+      from_station: leg.station_from,
+      to_station: leg.station_to,
+      duration_minutes: Math.round(leg.travel_seconds / 60),
+      departure_time: formatIsoToTime(leg.departure_time),
+      arrival_time: formatIsoToTime(leg.arrival_time),
+      wait_minutes: leg.wait_seconds > 0 ? Math.round(leg.wait_seconds / 60) : undefined,
+      n_stops: leg.intermediate_stations.length + 1,
+      stops: type === "transit" ? [leg.station_from, ...leg.intermediate_stations, leg.station_to] : undefined,
+      destination: leg.direction || undefined,
+      geometry,
+      distance_km: (leg as any).distance_m ? (leg as any).distance_m / 1000 : undefined,
+      realtime_departures: leg.realtime_departures?.length > 0
+        ? leg.realtime_departures.map(parseRealtimeDeparture)
+        : undefined,
+      realtime_source: leg.realtime_source,
+    };
+  });
+}
 
 // Fallback : reconstruit les steps depuis le path brut (ancien format)
 function parseRouteSteps(path: any[], stations: Station[]): RouteStep[] {
@@ -563,6 +597,7 @@ const api = {
       lon: item.lon ?? 0,
       lines: item.line_name ? [item.line_name] : [],
       stop_id: item.stop_id,
+      wheelchair_boarding: item.wheelchair_boarding,
     }))
   ),
   connectivity: () => apiFetch<any>("/api/connectivity").then(res => ({
@@ -637,6 +672,14 @@ const api = {
   geocode: (address: string) =>
     apiFetch<any>(`/api/geocode?${new URLSearchParams({ address })}`),
 
+  autocomplete: (q: string) =>
+    apiFetch<any[]>(`/api/geocode/autocomplete?${new URLSearchParams({ q })}`),
+
+  reverseGeocode: (lat: number, lon: number) =>
+    apiFetch<any>(`/api/geocode/reverse?${new URLSearchParams({ lat: String(lat), lon: String(lon) })}`),
+
+
+
   addressRoute: (
     origin: string,
     destination: string,
@@ -659,22 +702,6 @@ function fmtMin(m: number) { return m < 60 ? `${m} min` : `${Math.floor(m / 60)}
 function fmtCO2(g: number) { return g < 1000 ? `${g} g` : `${(g / 1000).toFixed(1)} kg`; }
 function fmtDist(km: number) { return km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1)} km`; }
 
-function RealtimeSourceBadge({ source }: { source?: string }) {
-  const isMobile = useIsMobile();
-  if (!source || source === "STATIC") return null;
-  const config: Record<string, { label: string; shortLabel: string; color: string }> = {
-    PRIM: { label: "Temps réel", shortLabel: "Live", color: "bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200/60 dark:border-emerald-500/20" },
-    GTFS: { label: "Horaires planifiés", shortLabel: "Planifié", color: "bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-400 border-blue-200/60 dark:border-blue-500/20" },
-    MIXED: { label: "Mixte", shortLabel: "Mixte", color: "bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-400 border-amber-200/60 dark:border-amber-500/20" },
-  };
-  const c = config[source] ?? { label: source, shortLabel: source, color: "bg-slate-100 dark:bg-slate-500/15 text-slate-700 dark:text-slate-400 border-slate-200/60 dark:border-slate-500/20" };
-  return (
-    <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border ${c.color}`}>
-      <span className="w-1 h-1 rounded-full bg-current" />
-      {isMobile ? c.shortLabel : c.label}
-    </span>
-  );
-}
 
 // ─── Leaflet map setup ────────────────────────────────────────────────────────
 
@@ -708,6 +735,241 @@ function createPinIcon(fillColor: string, isDarkMode = false): L.DivIcon {
   return L.divIcon({ html: svg, className: "", iconSize: [28, 36], iconAnchor: [14, 36] });
 }
 
+// ─── StationPopupContent ──────────────────────────────────────────────────────
+
+function StationPopupContent({
+  station,
+  rawStations,
+  trafficReports,
+  onSetDeparture,
+  onSetArrival,
+  isDarkMode,
+  map,
+}: {
+  station: Station;
+  rawStations: Station[];
+  trafficReports: TrafficReport[];
+  onSetDeparture?: (name: string) => void;
+  onSetArrival?: (name: string) => void;
+  isDarkMode?: boolean;
+  map?: L.Map;
+}) {
+  const [departures, setDepartures] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const lines = useMemo(() => {
+    const lSet = new Set<string>();
+    rawStations.forEach(s => {
+      if (s.name === station.name) {
+        s.lines?.forEach(l => lSet.add(l));
+      }
+    });
+    return Array.from(lSet).sort((a, b) => {
+      const numA = parseInt(a.replace(/\D/g, "")) || 99;
+      const numB = parseInt(b.replace(/\D/g, "")) || 99;
+      return numA - numB || a.localeCompare(b);
+    });
+  }, [station.name, rawStations]);
+
+  const isAccessible = useMemo(() => {
+    return rawStations.some(s => s.name === station.name && s.wheelchair_boarding === 1);
+  }, [station.name, rawStations]);
+
+  const accessibleLines = useMemo(() => {
+    return lines.filter(l => rawStations.some(s => s.name === station.name && s.lines?.includes(l) && s.wheelchair_boarding === 1));
+  }, [station.name, lines, rawStations]);
+
+  const stationReports = useMemo(() => {
+    return trafficReports.filter(r =>
+      r.impacted_objects.some(obj => {
+        if (obj.type === "line") {
+          return lines.includes(obj.name);
+        } else {
+          return obj.name.toLowerCase().includes(station.name.toLowerCase()) ||
+            station.name.toLowerCase().includes(obj.name.toLowerCase());
+        }
+      })
+    );
+  }, [station.name, lines, trafficReports]);
+
+  const fetchDepartures = useCallback(async () => {
+    setLoading(true);
+    try {
+      const platforms = rawStations.filter(s => s.name === station.name && s.stop_id);
+      const results = await Promise.all(
+        platforms.map(p =>
+          apiFetch<any[]>(`/api/realtime/departures?stop_id=${p.stop_id}`)
+            .then((list: any[]) => list.map(d => ({ ...d, line: p.lines?.[0] || d.line })))
+            .catch(() => [])
+        )
+      );
+      const flat = results.flat();
+      const sorted = flat.sort((a, b) => {
+        const tA = new Date(a.expected || a.aimed).getTime();
+        const tB = new Date(b.expected || b.aimed).getTime();
+        return tA - tB;
+      });
+      setDepartures(sorted);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [station.name, rawStations]);
+
+  useEffect(() => {
+    fetchDepartures();
+  }, [fetchDepartures]);
+
+  const groupedDepartures = useMemo(() => {
+    const groups: Record<string, any[]> = {};
+    departures.forEach(d => {
+      const line = d.line || "Métro";
+      if (!groups[line]) groups[line] = [];
+      groups[line].push(d);
+    });
+    return groups;
+  }, [departures]);
+
+  const getMinsRemaining = (expectedStr: string, aimedStr: string) => {
+    try {
+      const expected = new Date(expectedStr || aimedStr);
+      const diffMs = expected.getTime() - Date.now();
+      const mins = Math.max(0, Math.round(diffMs / (60 * 1000)));
+      return mins;
+    } catch {
+      return 0;
+    }
+  };
+
+  return (
+    <div className="p-3 text-slate-800 dark:text-slate-200 select-none text-xs font-sans max-h-[380px] overflow-y-auto no-scrollbar">
+      {/* Title */}
+      <div className="flex items-start justify-between gap-2 mb-2">
+        <div>
+          <h3 className="font-bold text-sm text-slate-900 dark:text-white leading-tight">
+            {station.name}
+          </h3>
+          <div className="flex items-center gap-1.5 mt-1">
+            <span className="text-[10px] text-slate-500 dark:text-slate-400">PMR :</span>
+            {isAccessible ? (
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[9px] font-semibold bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400">
+                <Accessibility className="w-2.5 h-2.5" /> Accessible
+                {accessibleLines.map(l => (
+                  <LineBadge key={l} line={l} size="sm" />
+                ))}
+              </span>
+            ) : (
+              <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-slate-100 dark:bg-slate-850 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-white/5">
+                Non accessible
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Transfers */}
+      {lines.length > 1 && (
+        <div className="mb-3 pt-2 border-t border-slate-100 dark:border-white/5">
+          <span className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Correspondances :</span>
+          <div className="flex flex-wrap gap-1">
+            {lines.map(l => (
+              <LineBadge key={l} line={l} size="sm" />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Action Buttons */}
+      <div className="grid grid-cols-2 gap-2 mb-3">
+        <button
+          onClick={() => {
+            onSetDeparture?.(station.name);
+            map?.closePopup();
+          }}
+          className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-green-500/20 bg-green-500/10 hover:bg-green-500/20 text-green-700 dark:text-green-400 transition-all font-semibold active:scale-95 cursor-pointer"
+        >
+          <Navigation2 className="w-3.5 h-3.5 rotate-45 text-green-500" />
+          <span>Départ</span>
+        </button>
+        <button
+          onClick={() => {
+            onSetArrival?.(station.name);
+            map?.closePopup();
+          }}
+          className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-red-500/20 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 transition-all font-semibold active:scale-95 cursor-pointer"
+        >
+          <MapIcon className="w-3.5 h-3.5 text-red-500" />
+          <span>Arrivée</span>
+        </button>
+      </div>
+
+      {/* Perturbations */}
+      {stationReports.length > 0 && (
+        <div className="mb-3 p-2 bg-amber-500/10 dark:bg-amber-500/5 border border-amber-500/20 rounded-xl space-y-1">
+          <div className="flex items-center gap-1.5 text-[10px] text-amber-700 dark:text-amber-400 font-bold">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>Perturbations ({stationReports.length})</span>
+          </div>
+          <div className="max-h-[80px] overflow-y-auto space-y-1.5 pr-1" style={{ scrollbarWidth: "thin" }}>
+            {stationReports.map((r, i) => (
+              <div key={i} className="text-[10px] leading-snug border-b border-amber-500/10 pb-1 last:border-0 last:pb-0">
+                <span className="text-slate-650 dark:text-slate-300">{r.title}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Next Departures */}
+      <div className="pt-2 border-t border-slate-100 dark:border-white/5">
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[10px] text-slate-500 dark:text-slate-400 uppercase tracking-wider font-bold">Prochains départs</span>
+          <button onClick={fetchDepartures} disabled={loading} className="text-slate-500 hover:text-slate-800 dark:hover:text-white transition-colors p-1">
+            <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+          </button>
+        </div>
+
+        {loading ? (
+          <div className="flex items-center justify-center gap-1.5 py-4 text-slate-500 dark:text-slate-400">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span>Chargement des horaires…</span>
+          </div>
+        ) : Object.keys(groupedDepartures).length === 0 ? (
+          <div className="text-center py-4 text-slate-500 dark:text-slate-400">
+            Aucun départ imminent trouvé
+          </div>
+        ) : (
+          <div className="space-y-3 max-h-[160px] overflow-y-auto pr-1" style={{ scrollbarWidth: "thin" }}>
+            {Object.entries(groupedDepartures).map(([line, list]) => (
+              <div key={line} className="space-y-1">
+                <div className="flex items-center gap-1.5 border-b border-slate-100 dark:border-white/5 pb-0.5">
+                  <LineBadge line={line} size="sm" />
+                </div>
+                <div className="space-y-1 pl-1">
+                  {list.slice(0, 4).map((d, i) => {
+                    const mins = getMinsRemaining(d.expected, d.aimed);
+                    return (
+                      <div key={i} className="flex items-center justify-between text-[11px] py-0.5">
+                        <span className="font-medium text-slate-900 dark:text-slate-200 truncate max-w-[170px]">
+                          {d.destination}
+                        </span>
+                        <span className="font-mono font-bold text-blue-600 dark:text-blue-400 shrink-0">
+                          {mins === 0 ? "à l'approche" : `${mins} min`}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ─── CustomMap ────────────────────────────────────────────────────────────────
 
 interface MapProps {
@@ -718,21 +980,121 @@ interface MapProps {
   isDarkMode?: boolean;
   addressResult?: AddressRouteResponse | null;
   isMobile?: boolean;
+  focusedStation?: Station | null;
+  onFocusedStationClear?: () => void;
+  onSetDeparture?: (name: string) => void;
+  onSetArrival?: (name: string) => void;
+  trafficReports?: TrafficReport[];
 }
 
-function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkMode, isMobile }: MapProps) {
+function CustomMap({
+  route,
+  addressResult,
+  stations,
+  rawStations,
+  edges,
+  isDarkMode,
+  isMobile,
+  focusedStation,
+  onFocusedStationClear,
+  onSetDeparture,
+  onSetArrival,
+  trafficReports = [],
+}: MapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const networkLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const initializedRef = useRef(false);
   const [mapReady, setMapReady] = useState(false);
+  const [currentZoom, setCurrentZoom] = useState(14);
   const lastRouteSignatureRef = useRef<string>("");
+  const hasCenteredRef = useRef(false);
+  const lastFocusedStationIdRef = useRef<string | null>(null);
+
+  const bindStationPopup = useCallback((marker: L.Layer, stationName: string, lat: number, lon: number) => {
+    marker.on("click", (e) => {
+      L.DomEvent.stopPropagation(e as any);
+      const map = mapRef.current;
+      if (!map) return;
+
+      // Close tooltip immediately on click
+      if ((marker as any).closeTooltip) {
+        (marker as any).closeTooltip();
+      }
+
+      // Center map exactly on station coordinate
+      map.setView([lat, lon], map.getZoom(), { animate: true });
+
+      // Track active station popup
+      (map as any).activePopupStationName = stationName;
+
+      const s: Station = { id: stationName, name: stationName, lat, lon };
+      const popupDiv = document.createElement("div");
+      const root = createRoot(popupDiv);
+      root.render(
+        <StationPopupContent
+          station={s}
+          rawStations={rawStations}
+          trafficReports={trafficReports}
+          onSetDeparture={onSetDeparture}
+          onSetArrival={onSetArrival}
+          isDarkMode={isDarkMode}
+          map={map}
+        />
+      );
+      L.popup({ className: "custom-leaflet-popup", minWidth: 380, maxWidth: 380, offset: [0, -4] })
+        .setLatLng([lat, lon])
+        .setContent(popupDiv)
+        .openOn(map);
+
+      map.on("popupclose", (closeEvent) => {
+        if (closeEvent.popup.getContent() === popupDiv) {
+          if ((map as any).activePopupStationName === stationName) {
+            (map as any).activePopupStationName = null;
+          }
+          setTimeout(() => {
+            try { root.unmount(); } catch (err) { }
+          }, 100);
+        }
+      });
+    });
+  }, [rawStations, trafficReports, onSetDeparture, onSetArrival, isDarkMode]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const handleZoom = () => {
+      setCurrentZoom(map.getZoom());
+    };
+    map.on("zoomend", handleZoom);
+    return () => {
+      map.off("zoomend", handleZoom);
+    };
+  }, [mapReady]);
 
   const stationById = useMemo(
     () => Object.fromEntries(rawStations.filter(s => s && s.id).map(s => [s.id, s])),
     [rawStations],
   );
+
+  const stationAccessibilityKeys = useMemo(() => {
+    const keys = new Set<string>();
+    rawStations.forEach(s => {
+      if (s && s.name && s.wheelchair_boarding === 1) {
+        const line = s.lines?.[0] || "";
+        keys.add(`${s.name}::${line}`);
+      }
+    });
+    return keys;
+  }, [rawStations]);
+
+  const isStationAccessibleOnLine = useCallback((name: string, line?: string) => {
+    if (!line) {
+      return rawStations.some(s => s && s.name === name && s.wheelchair_boarding === 1);
+    }
+    return stationAccessibilityKeys.has(`${name}::${line}`);
+  }, [rawStations, stationAccessibilityKeys]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -776,7 +1138,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     const netLayer = networkLayerRef.current;
     if (!map || !netLayer) return;
     netLayer.clearLayers();
-    if (route || addressResult || stations.length === 0) return;
+    if (route || stations.length === 0) return;
 
     const displayedKeys = new Set(stations.map(s => `${s.name}::${s.lines?.[0] || ""}`));
     const drawnPairs = new Set<string>();
@@ -797,7 +1159,12 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
       const color = isTransfer
         ? (isDarkMode ? "#475569" : "#94a3b8")
         : getLineBg(e.line);
-      const weight = isTransfer ? 1.8 : 3;
+
+      // Calcul dynamique de l'épaisseur de ligne selon le niveau de zoom
+      const weight = isTransfer
+        ? Math.max(0.8, (currentZoom - 10) * 0.5)
+        : Math.max(1.2, (currentZoom - 10) * 0.9);
+
       const opacity = 0.75;
       const dashArray = isTransfer ? "3, 3" : undefined;
       L.polyline([[s.lat, s.lon], [t.lat, t.lon]], { color, weight, opacity, dashArray }).addTo(netLayer);
@@ -806,19 +1173,44 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     const validStations = stations.filter(s => s && s.lat && s.lon && Math.abs(s.lat) > 0.001);
     validStations.forEach(s => {
       const color = s.lines?.[0] ? getLineBg(s.lines[0]) : "#64748b";
+
+      // Calcul dynamique du rayon et de la bordure du marqueur station
+      const radius = Math.max(1.8, currentZoom - 9.5);
+      const markerStroke = Math.max(1, currentZoom - 12);
+
       const marker = L.circleMarker([s.lat, s.lon], {
-        radius: 4.5,
+        radius: radius,
         fillColor: isDarkMode ? "#12151e" : "#ffffff",
         color: color,
-        weight: 2,
+        weight: markerStroke,
         fillOpacity: 1,
       });
       if (!isMobile) {
-        marker.bindTooltip(s.name, { permanent: false, direction: "top", offset: [0, -4], className: "custom-tooltip" });
+        const sortedLines = [...(s.lines ?? [])].sort((a, b) => {
+          const numA = parseInt(a.replace(/\D/g, "")) || 99;
+          const numB = parseInt(b.replace(/\D/g, "")) || 99;
+          return numA - numB || a.localeCompare(b);
+        });
+        const badgesHtml = sortedLines
+          .map(line => renderToStaticMarkup(<LineBadge line={line} size="sm" />))
+          .join(" ");
+        const accessIcon = s.wheelchair_boarding === 1
+          ? renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)
+          : "";
+        const tooltipHtml = `<span style="display:inline-flex;align-items:center;gap:4px;">${badgesHtml}<span style="vertical-align:middle;">${s.name}${accessIcon}</span></span>`;
+        marker.bindTooltip(tooltipHtml, { permanent: false, direction: "top", offset: [0, -4], className: "custom-tooltip" });
+        marker.on("tooltipopen", () => {
+          const map = mapRef.current;
+          if (map && (map as any).activePopupStationName === s.name) {
+            marker.closeTooltip();
+          }
+        });
       }
+      bindStationPopup(marker, s.name, s.lat, s.lon);
       marker.addTo(netLayer);
     });
-    if (validStations.length > 0) {
+    if (validStations.length > 0 && !hasCenteredRef.current) {
+      hasCenteredRef.current = true;
       const paddingTL: L.PointExpression = [20, 20];
       const paddingBR: L.PointExpression = isMobile ? [20, window.innerHeight * 0.45] : [20, 20];
       const bounds = L.latLngBounds(validStations.map(s => [s.lat, s.lon] as L.LatLngTuple));
@@ -829,11 +1221,11 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         animate: false
       });
       const zoom = isMobile ? 1 : 2;
-      const panY = isMobile ? -500 : -150;
+      const panY = isMobile ? -500 : -700;
       map.setZoom(map.getZoom() + zoom, { animate: false });
       map.panBy([0, panY], { animate: false });
     }
-  }, [mapReady, route, addressResult, stations, edges, stationById, isDarkMode, isMobile]);
+  }, [mapReady, route, addressResult, stations, edges, stationById, isDarkMode, isMobile, currentZoom]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -845,70 +1237,6 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     // Aucun itinéraire métro
     if (!route) {
       lastRouteSignatureRef.current = "";
-
-      // ============================
-      // Affichage des adresses + marche
-      // ============================
-      if (addressResult) {
-        const firstOpt = addressResult.options[0];
-        if (!firstOpt) return;
-
-        // Origine
-        L.marker(
-          [firstOpt.origin_lat, firstOpt.origin_lon],
-          {
-            icon: createPinIcon("#a855f7", isDarkMode),
-            title: firstOpt.origin_label,
-            zIndexOffset: 1000,
-          }
-        )
-          .bindTooltip(firstOpt.origin_label, {
-            className: "custom-tooltip",
-          })
-          .addTo(routeLayer);
-
-        // Destination
-        L.marker(
-          [firstOpt.destination_lat, firstOpt.destination_lon],
-          {
-            icon: createPinIcon("#f97316", isDarkMode),
-            title: firstOpt.destination_label,
-            zIndexOffset: 1000,
-          }
-        )
-          .bindTooltip(firstOpt.destination_label, {
-            className: "custom-tooltip",
-          })
-          .addTo(routeLayer);
-
-        // Marche à pied
-        [firstOpt.walk_to_first, firstOpt.walk_from_last].forEach((walk) => {
-          if (!walk || walk.geometry.length < 2) return;
-
-          const pts = walk.geometry.map(
-            ([lat, lon]: [number, number]) => [lat, lon] as L.LatLngTuple
-          );
-
-          L.polyline(pts, {
-            color: "#a855f7",
-            weight: 3,
-            opacity: 0.7,
-            dashArray: "6 5",
-          }).addTo(routeLayer);
-        });
-
-        const allPts: L.LatLngTuple[] = [
-          [firstOpt.origin_lat, firstOpt.origin_lon],
-          [firstOpt.destination_lat, firstOpt.destination_lon],
-        ];
-
-        map.fitBounds(L.latLngBounds(allPts), {
-          padding: [60, 60],
-          maxZoom: 15,
-          animate: true,
-        });
-      }
-
       return;
     }
 
@@ -933,10 +1261,14 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
       latlngs.forEach((p) => allPts.push(p));
 
+      const weight = isTransfer
+        ? Math.max(0.8, (currentZoom - 10) * 0.5)
+        : Math.max(1.2, (currentZoom - 10) * 0.9);
+
       if (isTransfer) {
         L.polyline(latlngs, {
           color: "#000",
-          weight: 5,
+          weight: weight,
           opacity: 0.1,
           lineCap: "round",
           lineJoin: "round",
@@ -944,7 +1276,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
         L.polyline(latlngs, {
           color,
-          weight: 3,
+          weight: weight,
           opacity: 0.9,
           dashArray: "5, 5",
           lineCap: "round",
@@ -953,7 +1285,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
       } else {
         L.polyline(latlngs, {
           color: "#000",
-          weight: 9,
+          weight: weight,
           opacity: 0.25,
           lineCap: "round",
           lineJoin: "round",
@@ -961,7 +1293,7 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
         L.polyline(latlngs, {
           color,
-          weight: 6,
+          weight: weight,
           opacity: 0.95,
           lineCap: "round",
           lineJoin: "round",
@@ -972,7 +1304,12 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         const coords = step.geometry?.[idx];
         if (!coords) return;
 
-        L.marker(coords, {
+        const isAcc = isStationAccessibleOnLine(stopName, step.line);
+        const displayName = isAcc
+          ? `${stopName} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
+          : stopName;
+
+        const marker = L.marker(coords, {
           icon: createStationIcon(
             step.line ? getLineBg(step.line) : "#94a3b8",
             false,
@@ -980,29 +1317,48 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
           ),
           title: stopName,
           zIndexOffset: 200,
-        })
-          .bindTooltip(stopName, {
-            permanent: false,
-            direction: "top",
-            offset: [0, -6],
-            className: "custom-tooltip",
-          })
-          .addTo(routeLayer);
+        });
+        marker.bindTooltip(displayName, {
+          permanent: false,
+          direction: "top",
+          offset: [0, -6],
+          className: "custom-tooltip",
+        });
+        marker.on("tooltipopen", () => {
+          const map = mapRef.current;
+          if (map && (map as any).activePopupStationName === stopName) {
+            marker.closeTooltip();
+          }
+        });
+        bindStationPopup(marker, stopName, coords[0], coords[1]);
+        marker.addTo(routeLayer);
       });
     });
 
     const firstStep = route.steps[0];
     const lastStep = route.steps[route.steps.length - 1];
 
-    if (firstStep?.geometry?.length) {
-      const og = firstStep.geometry[0];
+    const firstOpt = addressResult?.options?.[0];
 
-      L.marker(og, {
+    // Origin Pin
+    const og = firstStep?.geometry?.length ? firstStep.geometry[0] : null;
+    const originCoords: L.LatLngTuple | null = firstOpt
+      ? [firstOpt.origin_lat, firstOpt.origin_lon]
+      : (og as L.LatLngTuple | null);
+    const originLabel = firstOpt?.origin_label || firstStep?.from_station || "";
+
+    if (originCoords) {
+      const firstLine = (firstStep?.type === "transit") ? firstStep.line : undefined;
+      const isAcc = isStationAccessibleOnLine(originLabel, firstLine);
+      const displayName = isAcc
+        ? `${originLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
+        : originLabel;
+      L.marker(originCoords, {
         icon: createPinIcon("#22c55e", isDarkMode),
-        title: firstStep.from_station,
+        title: originLabel,
         zIndexOffset: 1000,
       })
-        .bindTooltip(firstStep.from_station, {
+        .bindTooltip(displayName, {
           permanent: false,
           direction: "top",
           className: "custom-tooltip",
@@ -1010,15 +1366,25 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
         .addTo(routeLayer);
     }
 
-    if (lastStep?.geometry?.length) {
-      const dg = lastStep.geometry[lastStep.geometry.length - 1];
+    // Destination Pin
+    const dg = lastStep?.geometry?.length ? lastStep.geometry[lastStep.geometry.length - 1] : null;
+    const destCoords: L.LatLngTuple | null = firstOpt
+      ? [firstOpt.destination_lat, firstOpt.destination_lon]
+      : (dg as L.LatLngTuple | null);
+    const destLabel = firstOpt?.destination_label || lastStep?.to_station || "";
 
-      L.marker(dg, {
-        icon: createPinIcon("#ef4444", isDarkMode),
-        title: lastStep.to_station,
+    if (destCoords) {
+      const lastLine = (lastStep?.type === "transit") ? lastStep.line : undefined;
+      const isAcc = isStationAccessibleOnLine(destLabel, lastLine);
+      const displayName = isAcc
+        ? `${destLabel} ${renderToStaticMarkup(<Accessibility className="inline-block w-3.5 h-3.5 ml-1 align-middle text-blue-500 dark:text-sky-400" />)}`
+        : destLabel;
+      L.marker(destCoords, {
+        icon: createPinIcon("#f97316", isDarkMode),
+        title: destLabel,
         zIndexOffset: 1000,
       })
-        .bindTooltip(lastStep.to_station, {
+        .bindTooltip(displayName, {
           permanent: false,
           direction: "top",
           className: "custom-tooltip",
@@ -1048,6 +1414,61 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
     isMobile,
   ]);
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focusedStation || !focusedStation.lat || !focusedStation.lon) {
+      lastFocusedStationIdRef.current = null;
+      return;
+    }
+
+    if (lastFocusedStationIdRef.current === focusedStation.id) {
+      return;
+    }
+    lastFocusedStationIdRef.current = focusedStation.id;
+
+    map.flyTo([focusedStation.lat, focusedStation.lon], 16, {
+      animate: true,
+      duration: 1.5
+    });
+
+    const openPopupAfterFly = () => {
+      const popupDiv = document.createElement("div");
+      const root = createRoot(popupDiv);
+      root.render(
+        <StationPopupContent
+          station={focusedStation}
+          rawStations={rawStations}
+          trafficReports={trafficReports}
+          onSetDeparture={onSetDeparture}
+          onSetArrival={onSetArrival}
+          isDarkMode={isDarkMode}
+          map={map}
+        />
+      );
+      (map as any).activePopupStationName = focusedStation.name;
+
+      L.popup({ className: "custom-leaflet-popup", minWidth: 380, maxWidth: 380, offset: [0, -4] })
+        .setLatLng([focusedStation.lat, focusedStation.lon])
+        .setContent(popupDiv)
+        .openOn(map);
+
+      map.on("popupclose", (closeEvent) => {
+        if (closeEvent.popup.getContent() === popupDiv) {
+          if ((map as any).activePopupStationName === focusedStation.name) {
+            (map as any).activePopupStationName = null;
+          }
+          onFocusedStationClear?.();
+          lastFocusedStationIdRef.current = null;
+          setTimeout(() => {
+            try { root.unmount(); } catch (err) { }
+          }, 100);
+        }
+      });
+    };
+
+    map.once("moveend", openPopupAfterFly);
+  }, [focusedStation, rawStations, trafficReports, onSetDeparture, onSetArrival, isDarkMode, onFocusedStationClear]);
+
   return <div ref={containerRef} style={{ width: "100%", height: "100%", background: isDarkMode ? "#0e1118" : "#f1f5f9", minHeight: 0 }} />;
 }
 
@@ -1055,12 +1476,97 @@ function CustomMap({ route, addressResult, stations, rawStations, edges, isDarkM
 
 function LineBadge({ line, size = "sm" }: { line: string; size?: "sm" | "md" | "lg" }) {
   const { bg, text } = getLineColor(line);
-  const label = lineKey(line).slice(0, 2);
+  const label = lineKey(line);
+  // Les RER ont un label d'une seule lettre majuscule A–E → carré aux coins arrondis
+  const isRer = /^[A-E]$/.test(label);
+  const shape = isRer ? "rounded-md" : "rounded-full";
   const cls = size === "lg" ? "w-8 h-8 text-sm" : size === "md" ? "w-6 h-6 text-xs" : "w-5 h-5 text-[10px]";
   return (
-    <span className={`select-none inline-flex items-center justify-center font-bold rounded font-mono shrink-0 leading-none ${cls}`} style={{ backgroundColor: bg, color: text }}>
+    <span
+      className={`select-none inline-flex items-center justify-center font-bold ${shape} shrink-0 leading-none ${cls}`}
+      style={{
+        backgroundColor: bg,
+        color: text,
+        fontFamily: "'Parisine STD', 'Parisine', 'Helvetica Neue', Arial, sans-serif",
+      }}
+    >
       {label}
     </span>
+  );
+}
+
+// ─── MapStationSearch ──────────────────────────────────────────────────────────
+
+function MapStationSearch({ stations, onSelect }: { stations: Station[]; onSelect: (s: Station) => void }) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  const matches = useMemo(() => {
+    if (!query.trim()) return [];
+    return stations
+      .map(s => ({ station: s, score: getSearchScore(s, query) }))
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map(x => x.station)
+      .slice(0, 5);
+  }, [stations, query]);
+
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, []);
+
+  return (
+    <div ref={ref} className="absolute top-20 md:top-4 left-1/2 -translate-x-1/2 w-[90vw] md:w-96 z-[1000] pointer-events-auto">
+      <div className="flex items-center gap-2 bg-white/95 dark:bg-[#12151e]/95 shadow-lg border border-slate-200/80 dark:border-white/10 rounded-xl px-3 py-2.5 backdrop-blur-md">
+        <Search className="w-4 h-4 text-slate-500 shrink-0" />
+        <input
+          value={query}
+          onChange={e => { setQuery(e.target.value); setOpen(true); }}
+          onFocus={() => setOpen(true)}
+          placeholder="Rechercher une station sur la carte..."
+          className="bg-transparent outline-none text-xs md:text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full"
+        />
+        {query && (
+          <button onClick={() => { setQuery(""); setOpen(false); }} className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+      {open && matches.length > 0 && (
+        <div className="absolute top-full left-0 right-0 mt-1 bg-white/95 dark:bg-[#12151e]/95 border border-slate-200/80 dark:border-white/10 rounded-xl shadow-xl max-h-60 overflow-y-auto z-[1001] divide-y divide-slate-100 dark:divide-white/5 backdrop-blur-md">
+          {matches.map(s => (
+            <button
+              key={s.id}
+              onClick={() => {
+                onSelect(s);
+                setQuery(s.name);
+                setOpen(false);
+              }}
+              className="w-full text-left px-4 py-2.5 text-xs md:text-sm hover:bg-slate-50 dark:hover:bg-white/5 transition-colors flex items-center justify-between cursor-pointer"
+            >
+              <span className="font-medium text-slate-900 dark:text-white flex items-center gap-1.5">
+                {s.name}
+                {s.wheelchair_boarding === 1 && (
+                  <Accessibility className="w-3.5 h-3.5 text-blue-500 dark:text-sky-400 shrink-0" />
+                )}
+              </span>
+              <div className="flex gap-1 shrink-0">
+                {s.lines?.map(l => (
+                  <LineBadge key={l} line={l} size="sm" />
+                ))}
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1089,31 +1595,86 @@ function getSearchScore(station: Station, query: string): number {
 
 // ─── SmartInput ───────────────────────────────────────────────────────────────
 // Accepte à la fois les noms de stations (autocomplétion) et les adresses libres.
-
-function SmartInput({ value, onChange, placeholder, stations, icon, mode, onModeChange }: {
+function SmartInput({ value, onChange, placeholder, stations, icon }: {
   value: string;
   onChange: (v: string) => void;
   placeholder: string;
   stations: Station[];
   icon: React.ReactNode;
-  mode: InputMode;
-  onModeChange: (m: InputMode) => void;
 }) {
-  const [open, setOpen]   = useState(false);
+  const [open, setOpen] = useState(false);
   const [query, setQuery] = useState(value);
   const ref = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { if (value) setQuery(value); }, [value]);
+  // States pour l'autocomplétion d'adresses
+  const [addressMatches, setAddressMatches] = useState<any[]>([]);
+  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+  const [geolocating, setGeolocating] = useState(false);
+
+  useEffect(() => { setQuery(value); }, [value]);
 
   const stationMatches = useMemo(() => {
-    if (!query.trim() || mode === "address") return [];
+    if (!query.trim()) return [];
     return stations
       .map(s => ({ station: s, score: getSearchScore(s, query) }))
       .filter(x => x.score > 0)
       .sort((a, b) => b.score - a.score)
       .map(x => x.station)
-      .slice(0, 7);
-  }, [stations, query, mode]);
+      .slice(0, 5);
+  }, [stations, query]);
+
+  // Hook d'autocomplétion des adresses avec debounce
+  useEffect(() => {
+    if (!query.trim() || query.length < 3) {
+      setAddressMatches([]);
+      return;
+    }
+
+    const delayDebounceFn = setTimeout(async () => {
+      setLoadingSuggestions(true);
+      try {
+        const matches = await api.autocomplete(query);
+        setAddressMatches(matches);
+      } catch (err) {
+        console.error("[AUTOCOMPLETE] Error fetching suggestions:", err);
+      } finally {
+        setLoadingSuggestions(false);
+      }
+    }, 300); // 300ms debounce
+
+    return () => clearTimeout(delayDebounceFn);
+  }, [query]);
+
+  const geolocalize = async () => {
+    if (!navigator.geolocation) {
+      alert("La géolocalisation n'est pas supportée par votre navigateur.");
+      return;
+    }
+    setGeolocating(true);
+    navigator.geolocation.getCurrentPosition(
+      async (position) => {
+        try {
+          const { latitude, longitude } = position.coords;
+          const res = await api.reverseGeocode(latitude, longitude);
+          if (res && res.label) {
+            setQuery(res.label);
+            onChange(res.label);
+          }
+        } catch (err) {
+          console.error("Erreur de géocodage inverse :", err);
+          alert("Impossible de déterminer l'adresse de votre position actuelle.");
+        } finally {
+          setGeolocating(false);
+        }
+      },
+      (error) => {
+        console.error("Erreur de géolocalisation :", error);
+        alert("Accès à la position refusé ou indisponible.");
+        setGeolocating(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+    );
+  };
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -1123,7 +1684,7 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
     return () => document.removeEventListener("mousedown", handler);
   }, []);
 
-  const clear = () => { setQuery(""); onChange(""); setOpen(false); };
+  const clear = () => { setQuery(""); onChange(""); setOpen(false); setAddressMatches([]); };
 
   return (
     <div ref={ref} className="relative">
@@ -1133,42 +1694,121 @@ function SmartInput({ value, onChange, placeholder, stations, icon, mode, onMode
           value={query}
           onChange={e => { setQuery(e.target.value); onChange(e.target.value); setOpen(true); }}
           onFocus={() => setOpen(true)}
-          placeholder={mode === "address" ? "Ex: 15 rue de Rivoli Paris" : placeholder}
+          placeholder={placeholder}
           className="bg-transparent outline-none text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full"
         />
-        {query && (
+        <button
+          onClick={geolocalize}
+          type="button"
+          title="Utiliser ma position actuelle"
+          className="text-slate-500 hover:text-blue-500 transition-colors shrink-0 p-0.5 rounded hover:bg-slate-100 dark:hover:bg-white/5 mr-1"
+        >
+          {geolocating ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Navigation2 className="w-3.5 h-3.5 rotate-45" />
+          )}
+        </button>
+        {loadingSuggestions ? (
+          <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin shrink-0" />
+        ) : query ? (
           <button onClick={clear} className="text-slate-500 hover:text-slate-300 transition-colors shrink-0">
             <X className="w-3.5 h-3.5" />
           </button>
-        )}
+        ) : null}
       </div>
 
-      {/* Dropdown suggestions stations */}
-      {open && stationMatches.length > 0 && (
-        <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden">
-          {stationMatches.map(s => (
-            <button key={s.id}
-              className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
-              onMouseDown={e => {
-                e.preventDefault();
-                setQuery(s.name); onChange(s.name); setOpen(false);
-              }}>
-              <Navigation2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-              <span className="flex-1 truncate">{s.name}</span>
-              <div className="flex gap-1 shrink-0">
-                {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
+      {open && (stationMatches.length > 0 || addressMatches.length > 0) && (
+        <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden max-h-80 overflow-y-auto">
+          {/* Section Stations */}
+          {stationMatches.length > 0 && (
+            <div>
+              <div className="bg-slate-100/60 dark:bg-white/3 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-200/50 dark:border-white/5">
+                <Train className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span>Stations de Métro</span>
               </div>
-            </button>
-          ))}
+              {stationMatches.map(s => (
+                <button key={s.id}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
+                  onMouseDown={e => {
+                    e.preventDefault();
+                    setQuery(s.name); onChange(s.name); setOpen(false);
+                  }}>
+                  <Navigation2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span className="flex-1 truncate station-name-hover">
+                    {s.name}
+                    {s.wheelchair_boarding === 1 && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
+                  </span>
+                  <div className="flex gap-1 shrink-0">
+                    {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Section Adresses */}
+          {addressMatches.length > 0 && (
+            <div>
+              <div className="bg-slate-100/60 dark:bg-white/3 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-200/50 dark:border-white/5 border-t border-slate-200/50 dark:border-white/5">
+                <MapIcon className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <span>Adresses & Lieux</span>
+              </div>
+              {addressMatches.map((addr, idx) => (
+                <button key={idx}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
+                  onMouseDown={e => {
+                    e.preventDefault();
+                    setQuery(addr.label); onChange(addr.label); setOpen(false);
+                  }}>
+                  <MapIcon className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <div className="truncate font-medium">{addr.label}</div>
+                    {addr.postcode && addr.city && (
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {addr.postcode} {addr.city}
+                      </div>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
   );
 }
 
+
 // ─── RouteOptionCard ──────────────────────────────────────────────────────────
 
-function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption; selected: boolean; onClick: () => void }) {
+function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption | AddressRouteOption; selected: boolean; onClick: () => void }) {
+  const isAddress = "total_seconds" in opt;
+  const duration_minutes = isAddress
+    ? Math.round((opt as AddressRouteOption).total_seconds / 60)
+    : (opt as RouteOption).duration_minutes;
+  const distance_km = isAddress
+    ? (opt as AddressRouteOption).distance_km || 0
+    : (opt as RouteOption).distance_km;
+  const co2_grams = isAddress
+    ? (opt as AddressRouteOption).co2e_g || 0
+    : (opt as RouteOption).co2_grams;
+  const n_transfers = isAddress
+    ? (opt as AddressRouteOption).legs.filter(l => l.edge_type === "transfer").length
+    : (opt as RouteOption).n_transfers;
+  const departure_time = isAddress
+    ? formatIsoToTime((opt as AddressRouteOption).departure_time)
+    : (opt as RouteOption).departure_time;
+  const arrival_time = isAddress
+    ? formatIsoToTime((opt as AddressRouteOption).arrival_time)
+    : (opt as RouteOption).arrival_time;
+
+  const isWalkOnly = isAddress && (opt as AddressRouteOption).is_walk_only;
+  const lines = isAddress
+    ? (opt as AddressRouteOption).legs.filter(l => l.edge_type === "travel").map(l => l.line_name)
+    : (opt as RouteOption).lines;
+
   return (
     <button onClick={onClick}
       className={`w-full text-left rounded-xl border px-4 py-3 transition-all ${selected
@@ -1176,29 +1816,35 @@ function RouteOptionCard({ opt, selected, onClick }: { opt: RouteOption; selecte
         : "bg-slate-50 dark:bg-[#1e2433] border-slate-200 dark:border-white/8 hover:bg-slate-100 dark:hover:bg-white/5 hover:border-white/15"}`}>
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-1.5 flex-wrap mb-1.5">
-            {opt.lines.map((l, i) => (
-              <span key={i} className="flex items-center gap-1">
-                {i > 0 && <ChevronRight className="w-2.5 h-2.5 text-slate-600 dark:text-slate-500" />}
-                <LineBadge line={l} size="md" />
-              </span>
-            ))}
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {opt.departure_time && opt.arrival_time && (
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono flex flex-row items-center">{opt.departure_time} <ChevronRight className="w-2.5 h-2.5 mx-2" /> {opt.arrival_time}</div>
-            )}
-          </div>
+          {isWalkOnly ? (
+            <div className="flex items-center gap-1.5 text-sm font-medium text-slate-700 dark:text-slate-300">
+              <span>Trajet à pied</span>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 flex-wrap mb-1.5">
+              {lines.map((l, i) => (
+                <span key={i} className="flex items-center gap-1">
+                  {i > 0 && <ChevronRight className="w-2.5 h-2.5 text-slate-600 dark:text-slate-500" />}
+                  {l && <LineBadge line={l} size="md" />}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
         <div className="text-right shrink-0">
-          <div className="text-lg font-semibold text-slate-900 dark:text-white font-mono">{fmtMin(opt.duration_minutes)}</div>
+          <div className="text-lg font-semibold text-slate-900 dark:text-white font-mono">{fmtMin(duration_minutes)}</div>
+          {departure_time && arrival_time && (
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono flex items-center gap-1 justify-end mt-0.5">
+              {departure_time} <ChevronRight className="w-2.5 h-2.5 text-slate-500" /> {arrival_time}
+            </div>
+          )}
         </div>
       </div>
-      <div className="flex items-center gap-3 mt-2 text-[11px] text-slate-500 dark:text-slate-400">
-        <span>{fmtDist(opt.distance_km)}</span>
+      <div className="flex items-center gap-3 mt-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1.5 border-t border-slate-200/50 dark:border-white/5">
+        <span>{fmtDist(distance_km)}</span>
         <span className="text-slate-600">·</span>
-        <span className="flex items-center gap-1"><Leaf className="w-3 h-3 text-green-500/70" />{fmtCO2(opt.co2_grams)}</span>
-        {opt.n_transfers > 0 && (<><span className="text-slate-600">·</span><span>{opt.n_transfers} corresp.</span></>)}
+        <span className="flex items-center gap-1"><Leaf className="w-3 h-3 text-green-500/70" />{fmtCO2(co2_grams)}</span>
+        {n_transfers > 0 && (<><span className="text-slate-600">·</span><span>{n_transfers} corresp.</span></>)}
       </div>
     </button >
   );
@@ -1243,8 +1889,9 @@ function isTimeAfterOrEqual(t1: string, t2: string): boolean {
   }
 }
 
-function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
+function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation, isStationAccessible }: {
   step: RouteStep; isLast: boolean; expanded: boolean; onToggle: () => void; hideFromStation: boolean;
+  isStationAccessible: (name: string, line?: string) => boolean;
 }) {
   const isTransit = step.type === "transit";
   const lineColor = step.line ? getLineBg(step.line) : "#334155";
@@ -1261,7 +1908,12 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
       <div className={`flex-1 min-w-0 ${isLast ? "pb-1" : "pb-4"}`}>
         <div className="flex items-center gap-1.5 mb-0.5">
           {step.departure_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.departure_time}</span>}
-          {!hideFromStation && <span className="text-sm font-medium text-slate-900 dark:text-white truncate">{step.from_station}</span>}
+          {!hideFromStation && (
+            <span className="text-sm font-medium text-slate-900 dark:text-white truncate station-name-hover">
+              {step.from_station}
+              {isStationAccessible(step.from_station, step.line) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
+            </span>
+          )}
         </div>
 
         {isTransit && step.line && (
@@ -1273,13 +1925,22 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
                   Direction {step.destination}
                 </span>
               )}
-              <span className="text-xs text-slate-500 dark:text-slate-400 ml-auto">
-                {step.n_stops} arrêts · {fmtMin(step.duration_minutes)}
-              </span>
-              {(step.stops?.length ?? 0) > 2 && (
-                <button onClick={onToggle} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors p-0.5">
-                  {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              {(step.stops?.length ?? 0) > 2 ? (
+                <button
+                  onClick={onToggle}
+                  className="flex items-center gap-1 shrink-0 ml-auto hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer select-none"
+                >
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {step.n_stops} arrêts · {fmtMin(step.duration_minutes)}
+                  </span>
+                  {expanded ? <ChevronUp className="w-3.5 h-3.5 text-slate-600 dark:text-slate-500" /> : <ChevronDown className="w-3.5 h-3.5 text-slate-600 dark:text-slate-500" />}
                 </button>
+              ) : (
+                <div className="flex items-center gap-1 shrink-0 ml-auto select-none">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {step.n_stops} arrêts · {fmtMin(step.duration_minutes)}
+                  </span>
+                </div>
               )}
             </div>
             {/* Attente au quai */}
@@ -1308,8 +1969,10 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
         {expanded && step.stops && (
           <div className="ml-2 mb-2 space-y-0.5">
             {step.stops.slice(1, -1).map(s => (
-              <div key={s} className="text-[11px] text-slate-600 dark:text-slate-500 flex items-center gap-1.5">
-                <div className="w-1 h-1 rounded-full bg-slate-600 shrink-0" />{s}
+              <div key={s} className="text-[11px] text-slate-600 dark:text-slate-500 flex items-center gap-1.5 station-name-hover">
+                <div className="w-1 h-1 rounded-full bg-slate-600 shrink-0" />
+                {s}
+                {isStationAccessible(s, step.line) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
               </div>
             ))}
           </div>
@@ -1329,8 +1992,8 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
             <div className="flex gap-1.5 flex-wrap mb-2">
               {departures.slice(0, 3).map((d, i) => (
                 <span key={i} className={`inline-flex items-center gap-0.5 text-[11px] font-mono px-2 py-0.5 rounded border 
-                  ${step.realtime_source === "GTFS"
-                    ? "bg-slate-100 text-slate-600 border-slate-200 dark:bg-white/5 dark:text-slate-400 dark:border-white/10"
+                  ${d.source === "GTFS" || (d.source === undefined && step.realtime_source === "GTFS")
+                    ? "bg-blue-50 text-slate-600 border-blue-200 dark:bg-cyan-950 dark:text-blue-500 dark:border-white/10"
                     : d.delay_minutes > 1
                       ? "bg-rose-50 text-rose-700 border-rose-200/60 dark:bg-rose-950/40 dark:text-rose-400 dark:border-rose-800/30"
                       : "bg-emerald-50 text-emerald-700 border-emerald-200/60 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800/30"
@@ -1345,7 +2008,10 @@ function RouteStepItem({ step, isLast, expanded, onToggle, hideFromStation }: {
         {isLast && (
           <div className="flex items-center gap-1.5 mt-2">
             {step.arrival_time && <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">{step.arrival_time}</span>}
-            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">{step.to_station}</span>
+            <span className="text-sm font-semibold text-slate-900 dark:text-white truncate station-name-hover">
+              {step.to_station}
+              {isStationAccessible(step.to_station, step.line) && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
+            </span>
           </div>
         )}
       </div>
@@ -1361,7 +2027,7 @@ function NetworkPanel({ info, loading, onRefresh }: { info: NetworkInfo | null; 
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Réseau</span>
+        <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Statistiques</span>
         <button onClick={onRefresh} className="text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors p-2.5 md:p-1">
           <RefreshCw className={`w-4 h-4 md:w-3.5 md:h-3.5 ${loading ? "animate-spin" : ""}`} />
         </button>
@@ -1529,10 +2195,11 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
   const [selectedLine, setSelectedLine] = useState<string | null>(null);
 
   const metroLines = ["1", "2", "3", "3b", "4", "5", "6", "7", "7b", "8", "9", "10", "11", "12", "13", "14"];
+  const rerLines = ["A", "B", "C", "D", "E"];
 
   const reportsByLine = useMemo(() => {
     const map: Record<string, TrafficReport[]> = {};
-    metroLines.forEach(line => {
+    [...metroLines, ...rerLines].forEach(line => {
       map[line] = reports.filter(r =>
         r.impacted_objects.some(obj => obj.type === "line" && obj.name === line)
       );
@@ -1575,7 +2242,7 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
     return (
       <button
         onClick={() => setIsExpanded(true)}
-        className="fixed md:absolute top-4 right-4 z-[1000] flex items-center gap-2 px-4 py-3 md:px-3 md:py-2 rounded-xl shadow-lg border text-base md:text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-white/85 border-slate-200 hover:bg-white text-slate-800 dark:bg-slate-900/85 dark:border-white/10 dark:text-slate-200 dark:hover:bg-slate-900/95"
+        className="fixed md:absolute top-4 right-4 z-[1000] flex items-center gap-2 px-4 py-3 md:px-3 md:py-2 rounded-xl shadow-lg border text-white md:text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-[#FF639C]/60 border-[#FF639C]/50 hover:bg-[#FF639C]/75 dark:text-slate-200"
         style={{ backdropFilter: "blur(8px)" }}
       >
         {hasDisruptions ? (() => {
@@ -1612,7 +2279,7 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
       <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200/80 dark:border-white/10">
         <div className="flex items-center gap-1.5 text-slate-800 dark:text-white">
           <Info className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-          <span className="font-bold text-sm">Info Trafic Métro</span>
+          <span className="font-bold text-sm">Info Trafic Métro &amp; RER</span>
         </div>
         <button
           onClick={() => {
@@ -1627,36 +2294,70 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
 
       {/* Grid of Lines */}
       <div className="p-3 border-b border-slate-200/60 dark:border-white/5">
-        <div className="grid grid-cols-4 md:grid-cols-6 gap-2">
-          {metroLines.map(line => {
-            const status = getLineStatus(line);
-            const isSelected = selectedLine === line;
-            return (
-              <button
-                key={line}
-                onClick={() => setSelectedLine(isSelected ? null : line)}
-                className={`relative flex items-center justify-center p-2.5 md:p-1 rounded-lg border transition-all cursor-pointer ${isSelected
-                  ? "bg-blue-600/10 border-blue-500/50 dark:bg-blue-500/10 dark:border-blue-400/50 ring-1 ring-blue-500/30"
-                  : "bg-white/50 border-slate-200 hover:bg-white/80 hover:border-slate-300 dark:bg-slate-800/40 dark:border-white/5 dark:hover:bg-slate-800/80"
-                  }`}
-              >
-                <LineBadge line={line} size="sm" />
-                {status === "delay" && (
-                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 border border-white dark:border-slate-900 rounded-full" />
-                )}
-                {status === "interrupted" && (
-                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border border-white dark:border-slate-900 rounded-full" />
-                )}
-              </button>
-            );
-          })}
+        <div className="space-y-2">
+          {/* Métro */}
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5 px-0.5">Métro</p>
+            <div className="grid grid-cols-4 md:grid-cols-8 gap-1.5">
+              {metroLines.map(line => {
+                const status = getLineStatus(line);
+                const isSelected = selectedLine === line;
+                return (
+                  <button
+                    key={line}
+                    onClick={() => setSelectedLine(isSelected ? null : line)}
+                    className={`relative flex items-center justify-center p-2.5 md:p-1.5 rounded-lg border transition-all cursor-pointer ${isSelected
+                      ? "bg-blue-600/10 border-blue-500/50 dark:bg-blue-500/10 dark:border-blue-400/50 ring-1 ring-blue-500/30"
+                      : "bg-white/50 border-slate-200 hover:bg-white/80 hover:border-slate-300 dark:bg-slate-800/40 dark:border-white/5 dark:hover:bg-slate-800/80"
+                      }`}
+                  >
+                    <LineBadge line={line} size="sm" />
+                    {status === "delay" && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 border border-white dark:border-slate-900 rounded-full" />
+                    )}
+                    {status === "interrupted" && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border border-white dark:border-slate-900 rounded-full" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {/* RER */}
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-1.5 px-0.5">RER</p>
+            <div className="grid grid-cols-5 gap-1.5">
+              {rerLines.map(line => {
+                const status = getLineStatus(line);
+                const isSelected = selectedLine === line;
+                return (
+                  <button
+                    key={line}
+                    onClick={() => setSelectedLine(isSelected ? null : line)}
+                    className={`relative flex items-center justify-center p-2.5 md:p-1.5 rounded-lg border transition-all cursor-pointer ${isSelected
+                      ? "bg-blue-600/10 border-blue-500/50 dark:bg-blue-500/10 dark:border-blue-400/50 ring-1 ring-blue-500/30"
+                      : "bg-white/50 border-slate-200 hover:bg-white/80 hover:border-slate-300 dark:bg-slate-800/40 dark:border-white/5 dark:hover:bg-slate-800/80"
+                      }`}
+                  >
+                    <LineBadge line={line} size="sm" />
+                    {status === "delay" && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-amber-500 border border-white dark:border-slate-900 rounded-full" />
+                    )}
+                    {status === "interrupted" && (
+                      <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 border border-white dark:border-slate-900 rounded-full" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
         {selectedLine && (
           <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-1">
             <span>Filtre : Ligne {selectedLine}</span>
             <button
               onClick={() => setSelectedLine(null)}
-              className="text-blue-600 dark:text-blue-400 hover:underline"
+              className="text-[13px] text-blue-600 dark:text-blue-400 hover:underline"
             >
               Afficher tout
             </button>
@@ -1718,13 +2419,25 @@ export default function App() {
   const isMobile = useIsMobile();
   const [isPanelOpen, setIsPanelOpen] = useState(false);
   const [isDarkMode, setIsDarkMode] = useState(false);
+
+  useEffect(() => {
+    if (isDarkMode) {
+      document.documentElement.classList.add("dark");
+    } else {
+      document.documentElement.classList.remove("dark");
+    }
+  }, [isDarkMode]);
+
+  const [focusedStation, setFocusedStation] = useState<Station | null>(null);
+  const clearFocusedStation = useCallback(() => {
+    setFocusedStation(null);
+  }, []);
   const [stations, setStations] = useState<Station[]>([]);
   const [edges, setEdges] = useState<GraphEdge[]>([]);
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [departureTime, setDepartureTime] = useState("");
   const [showDepTime, setShowDepTime] = useState(false);
-  const [options, setOptions] = useState<RouteOption[] | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [routeDetail, setRouteDetail] = useState<RouteDetail | null>(null);
   const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
@@ -1738,7 +2451,6 @@ export default function App() {
   const [customHeight, setCustomHeight] = useState<number | null>(null);
   const hasDraggedRef = useRef(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  const [inputMode, setInputMode]       = useState<InputMode>("station");
   const [addressResult, setAddressResult] = useState<AddressRouteResponse | null>(null);
   const [selectedAddressOption, setSelectedAddressOption] = useState<AddressRouteOption | null>(null);
 
@@ -1812,7 +2524,16 @@ export default function App() {
       if (!s || !s.name) return;
       const line = s.lines?.[0] || "";
       const key = `${s.name}::${line}`;
-      if (!map.has(key)) map.set(key, { id: s.id, name: s.name, lat: s.lat, lon: s.lon, lines: [line] });
+      if (!map.has(key)) {
+        map.set(key, {
+          id: s.id,
+          name: s.name,
+          lat: s.lat,
+          lon: s.lon,
+          lines: [line],
+          wheelchair_boarding: s.wheelchair_boarding,
+        });
+      }
     });
     return Array.from(map.values());
   }, [stations]);
@@ -1843,10 +2564,9 @@ export default function App() {
   }, [sidebarView, loadNetworkInfo]);
 
   const reset = useCallback(() => {
-    setOptions(null);
     setRouteDetail(null);
     setAddressResult(null);
-    setSelectedAddressOption(null);  // ← ajouter
+    setSelectedAddressOption(null);
     setSelectedIdx(null);
     setError(null);
     setExpandedSteps(new Set());
@@ -1857,9 +2577,9 @@ export default function App() {
     if (!from || !to) return;
     setLoading(true);
     setError(null);
-    setOptions(null);
     setRouteDetail(null);
     setAddressResult(null);
+    setSelectedAddressOption(null);
     setSelectedIdx(null);
     setExpandedSteps(new Set());
     if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
@@ -1870,22 +2590,14 @@ export default function App() {
         return;
       }
 
-      if (inputMode === "address") {
-        const res = await api.addressRoute(from, to, departureTime || undefined);
-        setAddressResult(res);
-      } else {
-        setOptions(await api.routeOptions(from, to, departureTime || undefined, stations));
-      }
+      const res = await api.addressRoute(from, to, departureTime || undefined);
+      setAddressResult(res);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        setOptions([]);
-      } else {
-        setError("Aucun trajet trouvé. Vérifiez les stations ou adresses.");
-      }
+      setError("Aucun trajet trouvé. Vérifiez les stations ou adresses.");
     } finally {
       setLoading(false);
     }
-  }, [from, to, departureTime, backendOk, stations, inputMode]);
+  }, [from, to, departureTime, backendOk]);
 
   const selectOption = useCallback(async (idx: number) => {
     setSelectedIdx(idx);
@@ -1909,6 +2621,9 @@ export default function App() {
 
     // Construire un RouteDetail depuis les legs déjà simulés
     // pour réutiliser le même composant d'affichage que le mode station
+    // On filtre tous les segments de marche de opt.legs car ils ne contiennent pas la géométrie des rues (ils provoqueraient des tracés rectilignes).
+    const filteredLegs = opt.legs.filter(leg => leg.edge_type !== "walk");
+
     const allLegs = [
       ...(opt.walk_to_first ? [{
         edge_type: "walk",
@@ -1928,8 +2643,8 @@ export default function App() {
         line_id: "",
         geometry: opt.walk_to_first.geometry,
         distance_m: opt.walk_to_first.distance_m,
-      } as BackendLeg & { geometry?: [number,number][]; distance_m?: number }] : []),
-      ...opt.legs,
+      } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
+      ...filteredLegs,
       ...(opt.walk_from_last ? [{
         edge_type: "walk",
         line_name: "",
@@ -1948,7 +2663,7 @@ export default function App() {
         line_id: "",
         geometry: opt.walk_from_last.geometry,
         distance_m: opt.walk_from_last.distance_m,
-      } as BackendLeg & { geometry?: [number,number][]; distance_m?: number }] : []),
+      } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
     ];
 
     // Convertir en RouteStep avec géométrie pour la carte
@@ -1957,8 +2672,8 @@ export default function App() {
     setRouteDetail({
       option_index: opt.option_index,
       duration_minutes: Math.round(opt.total_seconds / 60),
-      distance_km: 0,
-      co2_grams: 0,
+      distance_km: opt.distance_km || 0,
+      co2_grams: opt.co2e_g || 0,
       n_transfers: opt.legs.filter(l => l.edge_type === "transfer").length,
       departure_time: formatIsoToTime(opt.departure_time),
       arrival_time: formatIsoToTime(opt.arrival_time),
@@ -1975,9 +2690,67 @@ export default function App() {
 
     const doRefresh = async () => {
       try {
-        const refreshed = await api.refresh(from, to, routeDetail.option_index, departureTime || undefined, stations);
-        // Mise à jour silencieuse : pas de loader, on garde l'ancien état si ça échoue
-        setRouteDetail(prev => prev ? { ...refreshed, option_index: prev.option_index } : null);
+        const res = await api.addressRoute(from, to, departureTime || undefined);
+        const opt = res.options.find(o => o.option_index === routeDetail.option_index);
+        if (opt) {
+          const filteredLegs = opt.legs.filter(leg => leg.edge_type !== "walk");
+
+          const allLegs = [
+            ...(opt.walk_to_first ? [{
+              edge_type: "walk",
+              line_name: "",
+              station_from: opt.walk_to_first.from_label,
+              station_to: opt.walk_to_first.to_label,
+              travel_seconds: opt.walk_to_first.duration_seconds,
+              wait_seconds: 0,
+              departure_time: opt.departure_time,
+              arrival_time: "",
+              direction: "",
+              intermediate_stations: [],
+              realtime_departures: [],
+              realtime_source: "STATIC",
+              stop_id_from: "",
+              stop_id_to: "",
+              line_id: "",
+              geometry: opt.walk_to_first.geometry,
+              distance_m: opt.walk_to_first.distance_m,
+            } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
+            ...filteredLegs,
+            ...(opt.walk_from_last ? [{
+              edge_type: "walk",
+              line_name: "",
+              station_from: opt.walk_from_last.from_label,
+              station_to: opt.walk_from_last.to_label,
+              travel_seconds: opt.walk_from_last.duration_seconds,
+              wait_seconds: 0,
+              departure_time: "",
+              arrival_time: opt.arrival_time,
+              direction: "",
+              intermediate_stations: [],
+              realtime_departures: [],
+              realtime_source: "STATIC",
+              stop_id_from: "",
+              stop_id_to: "",
+              line_id: "",
+              geometry: opt.walk_from_last.geometry,
+              distance_m: opt.walk_from_last.distance_m,
+            } as BackendLeg & { geometry?: [number, number][]; distance_m?: number }] : []),
+          ];
+
+          const steps = legsToStepsWithWalk(allLegs, stations);
+
+          setRouteDetail(prev => prev ? {
+            option_index: opt.option_index,
+            duration_minutes: Math.round(opt.total_seconds / 60),
+            distance_km: opt.distance_km || 0,
+            co2_grams: opt.co2e_g || 0,
+            n_transfers: opt.legs.filter(l => l.edge_type === "transfer").length,
+            departure_time: formatIsoToTime(opt.departure_time),
+            arrival_time: formatIsoToTime(opt.arrival_time),
+            steps,
+            realtime_source: opt.realtime_source,
+          } : null);
+        }
       } catch {
         // Échec silencieux — on conserve l'état actuel
       }
@@ -1987,15 +2760,33 @@ export default function App() {
     return () => {
       if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
     };
-    // On dépend uniquement de option_index pour ne pas relancer le polling à chaque refresh silencieux
-  }, [routeDetail?.option_index, backendOk]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [routeDetail?.option_index, backendOk, from, to, departureTime, stations]);
 
   const swap = () => { const t = from; setFrom(to); setTo(t); };
   const toggleStep = (i: number) => setExpandedSteps(prev => {
     const n = new Set(prev); n.has(i) ? n.delete(i) : n.add(i); return n;
   });
 
-  const selectedLines = options?.find(o => o.option_index === selectedIdx)?.lines ?? [];
+  const isStationAccessible = useMemo(() => {
+    const accKeys = new Set<string>();
+    const accNames = new Set<string>();
+    stations.forEach(s => {
+      if (s.name && s.wheelchair_boarding === 1) {
+        accNames.add(s.name);
+        s.lines?.forEach(line => {
+          accKeys.add(`${s.name}::${line}`);
+        });
+      }
+    });
+    return (name: string, line?: string) => {
+      if (!line) return accNames.has(name);
+      return accKeys.has(`${name}::${line}`);
+    };
+  }, [stations]);
+
+  const selectedLines = selectedAddressOption
+    ? selectedAddressOption.legs.filter(l => l.edge_type === "travel" && l.line_name).map(l => l.line_name)
+    : [];
 
   const routeLines = useMemo(() => {
     if (!routeDetail) return [];
@@ -2089,7 +2880,7 @@ export default function App() {
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b shrink-0 border-slate-200 dark:border-white/8">
           <div className="flex items-center gap-2.5">
-            <img src="/logo.png" alt="Paris'Go Logo" className="w-32" />
+            {isDarkMode ? (<img src="/logo_dark.png" alt="Paris'Go Logo" className="w-32 h-8 object-contain" />) : (<img src="/logo.png" alt="Paris'Go Logo" className="w-32 h-8 object-contain" />)}
           </div>
           <div className="flex items-center gap-0.5">
             <button onClick={() => setSidebarView("search")}
@@ -2102,7 +2893,7 @@ export default function App() {
             <button onClick={() => setIsDarkMode(!isDarkMode)}
               className="p-2.5 md:p-1.5 rounded-md transition-colors text-slate-600 dark:text-slate-500 hover:text-slate-900 dark:text-white hover:bg-slate-200 dark:hover:bg-white/10"
               title={isDarkMode ? "Thème clair" : "Thème sombre"}>
-              {isDarkMode ? <Sun className="w-5 h-5 text-yellow-500" /> : <Moon className="w-5 h-5 md:w-4 md:h-4" />}
+              {isDarkMode ? <Sun className="w-5 h-5 md:w-4 md:h-4 text-yellow-500" /> : <Moon className="w-5 h-5 md:w-4 md:h-4" />}
             </button>
           </div>
         </div>
@@ -2118,21 +2909,19 @@ export default function App() {
 
           {sidebarView === "search" && (
             <>
-              {!options && (
+              {!addressResult && (
                 <div className="space-y-1 pb-1">
-                  <h2 className="text-m font-bold text-slate-800 dark:text-white tracking-tight">Où allez-vous ?</h2>
                   <p className="text-s text-slate-500 dark:text-slate-400 leading-normal">
-                    Saisissez vos stations de départ et d'arrivée pour calculer votre itinéraire de métro et consulter les départs en temps réel.
+                    Go, Go, Paris'Go !
                   </p>
                 </div>
               )}
               {/* Formulaire */}
               <div className="space-y-2.5 md:space-y-2">
                 <SmartInput
-                  value={from} onChange={v => { setFrom(v); if (options) reset(); }}
-                  placeholder="Station de départ" stations={deduplicatedStations}
+                  value={from} onChange={v => { setFrom(v); if (addressResult) reset(); }}
+                  placeholder="Départ (adresse ou station)" stations={deduplicatedStations}
                   icon={<div className="w-2 h-2 rounded-full bg-green-400" />}
-                  mode={inputMode} onModeChange={setInputMode}
                 />
                 <div className="flex items-center gap-2">
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
@@ -2142,10 +2931,9 @@ export default function App() {
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
                 </div>
                 <SmartInput
-                  value={to} onChange={v => { setTo(v); if (options) reset(); }}
-                  placeholder="Station d'arrivée" stations={deduplicatedStations}
+                  value={to} onChange={v => { setTo(v); if (addressResult) reset(); }}
+                  placeholder="Arrivée (adresse ou station)" stations={deduplicatedStations}
                   icon={<div className="w-2 h-2 rounded-full bg-red-400" />}
-                  mode={inputMode} onModeChange={setInputMode}
                 />
 
                 <div>
@@ -2159,32 +2947,8 @@ export default function App() {
                       className="mt-1.5 w-full bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 md:py-2 md:px-3 text-base md:text-sm text-slate-900 dark:text-white outline-none focus:border-blue-500/50 transition-colors font-mono" />
                   )}
                 </div>
-
-                {/* Toggle mode station / adresse */}
-                <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#1a1e2b] rounded-lg">
-                  <button
-                    onClick={() => { setInputMode("station"); reset(); }}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      inputMode === "station"
-                        ? "bg-white dark:bg-[#1e2433] text-slate-900 dark:text-white shadow-sm"
-                        : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-                    }`}
-                  >
-                    Station
-                  </button>
-                  <button
-                    onClick={() => { setInputMode("address"); reset(); }}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                      inputMode === "address"
-                        ? "bg-white dark:bg-[#1e2433] text-slate-900 dark:text-white shadow-sm"
-                        : "text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-                    }`}
-                  >
-                    Adresse
-                  </button>
-                </div>
                 <button onClick={search} disabled={!from || !to || loading}
-                  className="w-full flex items-center justify-center gap-2.5 py-3.5 md:py-2.5 rounded-xl text-base md:text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#0066cc] dark:bg-blue-600 disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
+                  className="w-full flex items-center justify-center gap-2.5 py-3.5 md:py-2.5 rounded-xl text-base md:text-sm font-semibold transition-all disabled:opacity-40 disabled:cursor-not-allowed bg-[#FF639C]/85 dark:bg-[#FF9FC2]/85 dark:text-black disabled:bg-slate-200 disabled:text-slate-400 dark:disabled:bg-[#1e2433] dark:disabled:text-slate-500 text-white">
                   {loading ? <Loader2 className="w-5 h-5 md:w-4 md:h-4 animate-spin" /> : <Search className="w-5 h-5 md:w-4 md:h-4" />}
                   {loading ? "Recherche…" : "Rechercher"}
                 </button>
@@ -2199,27 +2963,10 @@ export default function App() {
               )}
 
               {/* Pas de résultats */}
-              {options !== null && options.length === 0 && !error && (
+              {addressResult !== null && addressResult.options.length === 0 && !error && (
                 <div className="text-center py-8">
                   <p className="text-slate-600 dark:text-slate-500 text-sm">Aucun trajet disponible</p>
-                  <p className="text-slate-600 text-xs mt-1">entre ces deux stations</p>
-                </div>
-              )}
-
-              {/* Liste des options */}
-              {options && options.length > 0 && !routeDetail && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                      {options.length} option{options.length > 1 ? "s" : ""}
-                    </span>
-                    <button onClick={reset} className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2">
-                      Effacer
-                    </button>
-                  </div>
-                  {options.map(opt => (
-                    <RouteOptionCard key={opt.option_index} opt={opt} selected={selectedIdx === opt.option_index} onClick={() => selectOption(opt.option_index)} />
-                  ))}
+                  <p className="text-slate-600 text-xs mt-1">entre ces deux adresses ou stations</p>
                 </div>
               )}
 
@@ -2230,83 +2977,18 @@ export default function App() {
                     <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                       {addressResult.options.length} option{addressResult.options.length > 1 ? "s" : ""}
                     </span>
-                    <button onClick={() => { reset(); setSelectedAddressOption(null); }}
+                    <button onClick={reset}
                       className="text-xs text-slate-500 hover:text-slate-300 transition-colors py-1 px-2">
                       Effacer
                     </button>
                   </div>
                   {addressResult.options.map(opt => (
-                    <button
+                    <RouteOptionCard
                       key={opt.option_index}
+                      opt={opt}
+                      selected={selectedAddressOption?.option_index === opt.option_index}
                       onClick={() => selectAddressOption(opt)}
-                      className={`w-full text-left bg-slate-50 dark:bg-[#1e2433] border rounded-xl px-4 py-3 space-y-2 transition-all
-                        hover:border-blue-500/40 hover:bg-slate-100 dark:hover:bg-white/5
-                        ${selectedAddressOption?.option_index === opt.option_index
-                          ? "border-blue-500/50 ring-1 ring-blue-500/30 bg-blue-600/10"
-                          : "border-slate-200 dark:border-white/8"}`}
-                    >
-                      {/* contenu identique à avant */}
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex-1">
-                          {opt.is_walk_only ? (
-                            <div className="flex items-center gap-1.5 text-sm font-medium text-slate-700 dark:text-slate-300">
-                              <span>🚶</span><span>Trajet à pied</span>
-                            </div>
-                          ) : (
-                            <div className="flex items-center gap-1 flex-wrap">
-                              {opt.walk_to_first && (
-                                <span className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                                  🚶 {Math.round(opt.walk_to_first.duration_seconds / 60)} min
-                                </span>
-                              )}
-                              {opt.legs.filter(l => l.edge_type === "travel").map((l, i) => (
-                                <span key={i} className="flex items-center gap-1">
-                                  {i > 0 && <ArrowRight className="w-2.5 h-2.5 text-slate-500" />}
-                                  {l.line_name && <LineBadge line={l.line_name} size="sm" />}
-                                </span>
-                              ))}
-                              {opt.walk_from_last && (
-                                <span className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1 ml-1">
-                                  🚶 {Math.round(opt.walk_from_last.duration_seconds / 60)} min
-                                </span>
-                              )}
-                            </div>
-                          )}
-                          <RealtimeSourceBadge source={opt.realtime_source} />
-                        </div>
-                        <div className="text-right shrink-0">
-                          <div className="text-lg font-semibold text-slate-900 dark:text-white font-mono">
-                            {fmtMin(Math.round(opt.total_seconds / 60))}
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                            {formatIsoToTime(opt.departure_time)} → {formatIsoToTime(opt.arrival_time)}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5">
-                        {opt.walk_to_first && (
-                          <div className="flex items-center gap-1.5">
-                            <span>🚶</span>
-                            <span>{opt.walk_to_first.from_label.split(",")[0]} → {opt.walk_to_first.to_label}</span>
-                            <span>· {Math.round(opt.walk_to_first.distance_m)} m</span>
-                          </div>
-                        )}
-                        {opt.legs.filter(l => l.edge_type === "travel").map((l, i) => (
-                          <div key={i} className="flex items-center gap-1.5">
-                            {l.line_name && <LineBadge line={l.line_name} size="sm" />}
-                            <span>{l.station_from} → {l.station_to}</span>
-                            {l.direction && <span className="text-slate-600">dir. {l.direction}</span>}
-                          </div>
-                        ))}
-                        {opt.walk_from_last && (
-                          <div className="flex items-center gap-1.5">
-                            <span>🚶</span>
-                            <span>{opt.walk_from_last.from_label} → {opt.walk_from_last.to_label.split(",")[0]}</span>
-                            <span>· {Math.round(opt.walk_from_last.distance_m)} m</span>
-                          </div>
-                        )}
-                      </div>
-                    </button>
+                    />
                   ))}
                 </div>
               )}
@@ -2321,7 +3003,7 @@ export default function App() {
                         setSelectedIdx(null);
                         setSelectedAddressOption(null);
                       }}
-                      className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2.5 dark:bg-white/5 md:bg-blue-100 rounded-lg flex items-center gap-1">
+                      className="text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1 px-2.5 dark:bg-white/5 bg-blue-50 rounded-lg flex items-center gap-1">
                       <ChevronLeft className="w-3 h-3" /> Options
                     </button>
                     <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -2356,11 +3038,11 @@ export default function App() {
                   {/* Étapes */}
                   <div className="bg-slate-100 dark:bg-[#1a1e2b] rounded-xl border border-slate-200 dark:border-white/8 px-4 pt-3 pb-1">
 
-                    {routeDetail.steps.map((step, i) => {
-                      // const hideFromStation = i > 0 && step.from_station === routeDetail.steps[i - 1].from_station;
+                    {routeDetail.steps.filter(step => !(step.type === "transfer" && step.duration_minutes === 0)).map((step, i, filteredList) => {
                       return (
-                        <RouteStepItem key={i} step={step} isLast={i === routeDetail.steps.length - 1}
-                          expanded={expandedSteps.has(i)} onToggle={() => toggleStep(i)} hideFromStation={false} />
+                        <RouteStepItem key={i} step={step} isLast={i === filteredList.length - 1}
+                          expanded={expandedSteps.has(i)} onToggle={() => toggleStep(i)} hideFromStation={false}
+                          isStationAccessible={isStationAccessible} />
                       );
                     })}
                   </div>
@@ -2389,7 +3071,21 @@ export default function App() {
         aria-label="Carte du réseau de transport"
         className="absolute inset-0 md:relative md:h-auto md:flex-1 z-0"
       >
-        <CustomMap route={routeDetail} addressResult={addressResult} stations={deduplicatedStations} rawStations={stations} edges={edges} isDarkMode={isDarkMode} isMobile={isMobile} />
+        <MapStationSearch stations={deduplicatedStations} onSelect={setFocusedStation} />
+        <CustomMap
+          focusedStation={focusedStation}
+          onFocusedStationClear={clearFocusedStation}
+          route={routeDetail}
+          addressResult={addressResult}
+          stations={deduplicatedStations}
+          rawStations={stations}
+          edges={edges}
+          isDarkMode={isDarkMode}
+          isMobile={isMobile}
+          onSetDeparture={setFrom}
+          onSetArrival={setTo}
+          trafficReports={trafficReports}
+        />
 
         {/* Widget d'informations trafic */}
         <TrafficReportsWidget reports={trafficReports} />

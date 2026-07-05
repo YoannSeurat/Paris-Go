@@ -165,3 +165,140 @@ def geocode(address: str) -> GeocodedAddress | None:
 def geocode_batch(addresses: list[str]) -> list[GeocodedAddress | None]:
     """Géocode plusieurs adresses. Pratique pour origin + destination en parallèle."""
     return [geocode(a) for a in addresses]
+
+
+def autocomplete(query: str, limit: int = 5) -> list[GeocodedAddress]:
+    """
+    Retourne des suggestions d'adresses en Île-de-France/Paris pour l'autocomplétion.
+    """
+    if not query or len(query.strip()) < 3:
+        return []
+
+    def is_in_idf(postcode: str) -> bool:
+        if not postcode:
+            return False
+        return postcode[:2] in {"75", "77", "78", "91", "92", "93", "94", "95"}
+
+    # On demande un peu plus de résultats à l'API pour pouvoir filtrer ensuite
+    api_limit = max(15, limit * 2)
+
+    # API Adresse gouv.fr
+    try:
+        # On favorise la région Île-de-France/Paris en passant les coordonnées du centre
+        resp = requests.get(
+            GOUV_API_URL,
+            params={
+                "q": query,
+                "limit": api_limit,
+                "lat": 48.8566,
+                "lon": 2.3522
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+        features = data.get("features", [])
+        results = []
+        for feat in features:
+            props = feat.get("properties", {})
+            coords = feat.get("geometry", {}).get("coordinates", [])
+            if len(coords) < 2:
+                continue
+            lon, lat = coords[0], coords[1]
+            postcode = props.get("postcode", "")
+
+            if is_in_idf(postcode):
+                results.append(
+                    GeocodedAddress(
+                        label=props.get("label", ""),
+                        lat=lat,
+                        lon=lon,
+                        score=props.get("score", 1.0),
+                        city=props.get("city", ""),
+                        postcode=postcode,
+                    )
+                )
+        return results[:limit]
+
+    except Exception as exc:
+        print(f"[GEOCODING] Autocomplete BAN échouée pour '{query}' : {exc}")
+
+        # Fallback Nominatim (limité à l'IDF par viewbox)
+        try:
+            resp = requests.get(
+                NOMINATIM_API_URL,
+                params={
+                    "q": query,
+                    "format": "json",
+                    "limit": api_limit,
+                    "viewbox": IDF_VIEWBOX,
+                    "bounded": 1,
+                    "addressdetails": 1,
+                },
+                headers=NOMINATIM_HEADERS,
+                timeout=REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            nominatim_results = resp.json()
+
+            results = []
+            for r in nominatim_results:
+                addr = r.get("address", {})
+                postcode = addr.get("postcode", "")
+
+                if is_in_idf(postcode):
+                    results.append(
+                        GeocodedAddress(
+                            label=r.get("display_name", ""),
+                            lat=float(r["lat"]),
+                            lon=float(r["lon"]),
+                            score=1.0,
+                            city=addr.get("city") or addr.get("town") or addr.get("village") or "",
+                            postcode=postcode,
+                        )
+                    )
+            return results[:limit]
+        except Exception as exc_nominatim:
+            print(f"[GEOCODING] Nominatim autocomplete échouée pour '{query}' : {exc_nominatim}")
+            return []
+
+
+def reverse_geocode(lat: float, lon: float) -> GeocodedAddress | None:
+    """
+    Traduit des coordonnées (lat, lon) en une adresse textuelle via l'API Adresse.
+    """
+    try:
+        resp = requests.get(
+            "https://api-adresse.data.gouv.fr/reverse/",
+            params={"lat": lat, "lon": lon, "limit": 1},
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+        features = data.get("features", [])
+        if not features:
+            return None
+
+        feat = features[0]
+        props = feat.get("properties", {})
+        coords = feat.get("geometry", {}).get("coordinates", [])
+
+        if len(coords) < 2:
+            return None
+
+        return GeocodedAddress(
+            label=props.get("label", ""),
+            lat=coords[1],
+            lon=coords[0],
+            score=props.get("score", 1.0),
+            city=props.get("city", ""),
+            postcode=props.get("postcode", ""),
+        )
+
+    except Exception as exc:
+        print(f"[GEOCODING] Reverse geocoding échoué pour ({lat}, {lon}) : {exc}")
+        return None
+
+

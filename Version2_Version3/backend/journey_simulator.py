@@ -23,6 +23,9 @@ Architecture :
     prim_cache            route_service → API response
 """
 
+# Accessoirement, tous les terminus sont fixés SAUF SPECIFIQUEMENT sur la 13 quand on va de la branche Saint-Denis et on s'arrête exactement à La Fourche, et sur la 7 quand on va de la branche Villejuif et on s'arrête exactement à Maison Blanche.
+# Dans ces deux cas, le problème ne fonctionne que dans cette direction spécifiquement. Si on s'essaie dans l'autre direction (ex. Maison Blanche à Villejuif Léo Lagrange) le terminus s'affiche correctement.
+
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -30,6 +33,7 @@ import networkx as nx
 
 import prim_cache as _cache
 from prim_cache import SOURCE_STATIC, SOURCE_GTFS, SOURCE_PRIM, SOURCE_MIXED
+from graph_builder import _find_terminus
 from temporal_routing import (
     JourneyLeg,
     _find_next_scheduled_departures_impl,
@@ -178,7 +182,15 @@ class JourneySimulator:
 
         # Calculer les totaux
         arrival_time         = current_time
-        total_seconds        = int((arrival_time - departure_time).total_seconds())
+
+        # Ajuster le départ au vrai passage si la première étape est du métro (travel)
+        # pour éviter d'afficher "maintenant" et de gonfler le temps de trajet avec l'attente initiale.
+        journey_departure_time = departure_time
+        if legs and legs[0].edge_type == "travel":
+            legs[0].wait_seconds = 0
+            journey_departure_time = legs[0].departure_time
+
+        total_seconds        = int((arrival_time - journey_departure_time).total_seconds())
         total_wait           = sum(l.wait_seconds for l in legs if l.edge_type == "travel")
         total_travel         = sum(l.travel_seconds for l in legs if l.edge_type in ("travel", "walk"))
         total_transfer       = sum(l.travel_seconds for l in legs if l.edge_type == "transfer")
@@ -193,7 +205,7 @@ class JourneySimulator:
             source_name=source_name or (legs[0].station_from if legs else ""),
             target_name=target_name or (legs[-1].station_to if legs else ""),
             path=path,
-            departure_time=departure_time,
+            departure_time=journey_departure_time,
             arrival_time=arrival_time,
             total_seconds=total_seconds,
             total_wait_seconds=total_wait,
@@ -310,15 +322,18 @@ class JourneySimulator:
         station_to   = str(self._graph.nodes[last_v].get("station_name", ""))
         line_name    = str(self._graph.nodes[first_u].get("line_name", ""))
 
-        # Direction depuis l'arete orientee first_u -> first_v (stockee par graph_builder).
-        # Contient le headsign GTFS ex: "Villejuif - Louis Aragon" ou "Mairie d'Ivry".
-        direction = self._get_direction(first_u, first_v, first_edge)
+        # Direction : on parcourt physiquement le graphe depuis last_v dans
+        # le sens du segment jusqu'au bout de la ligne, ce qui donne le vrai
+        # terminus sans ambiguïté même sur les lignes à embranchement.
+        # Même logique que format_path._find_terminus (seule source fiable).
+        penultimate_v = edges[-1][0]   # avant-dernier nœud du segment = u de la dernière arête
+        direction = _find_terminus(self._graph, last_v, penultimate_v, route_id) or ""
 
-        # direction_id oriente pour le filtre GTFS (0 ou 1).
-        oriented_dir = first_edge.get(f"direction_id_{first_u}_{first_v}")
-        if oriented_dir is None:
-            oriented_dir = first_edge.get("direction_id")
-        direction_id_filter = int(oriented_dir) if oriented_dir is not None else None
+        # direction_id : sur DiGraph, l'arc first_u→first_v porte directement
+        # le bon direction_id pour le filtre GTFS (0 ou 1).
+        direction_id_filter = first_edge.get("direction_id")
+        if direction_id_filter is not None:
+            direction_id_filter = int(direction_id_filter)
 
         # Temps de trajet statique total du segment
         static_seconds = sum(int(e.get("weight", 0)) for _, _, e in edges)
@@ -352,15 +367,9 @@ class JourneySimulator:
 
         prim_departure_dt = self._find_next_prim_departure(filtered_rt_departures, current_time)
 
-        if prim_departure_dt is not None:
-            wait_seconds = max(0, int((prim_departure_dt - current_time).total_seconds()))
-            departure_dt = prim_departure_dt
-            arrival_dt   = departure_dt + timedelta(seconds=static_seconds)
-            used_src     = SOURCE_PRIM
-            # N'exposer au frontend que les departs filtres dans la bonne direction
-            rt_departures = filtered_rt_departures
-        else:
-            # --- Tentative 2 : index GTFS avec filtre direction_id ---
+        # On aura besoin des scheduled_departures si pas de PRIM, ou s'il y a moins de 3 départs PRIM
+        scheduled_departures = []
+        if prim_departure_dt is None or len(filtered_rt_departures) < 3:
             stop_next = str(self._graph.nodes[first_v].get("stop_id", ""))
             scheduled_departures = _find_next_scheduled_departures_impl(
                 self._graph_data,
@@ -372,6 +381,36 @@ class JourneySimulator:
                 limit=5,
             )
 
+        if prim_departure_dt is not None:
+            wait_seconds = max(0, int((prim_departure_dt - current_time).total_seconds()))
+            departure_dt = prim_departure_dt
+            arrival_dt   = departure_dt + timedelta(seconds=static_seconds)
+            used_src     = SOURCE_PRIM
+            # N'exposer au frontend que les departs filtres dans la bonne direction
+            rt_departures = filtered_rt_departures
+            for dep in rt_departures:
+                dep["source"] = "PRIM"
+
+            # Si moins de 3 départs réels, compléter à 3 avec le GTFS planifié
+            if len(rt_departures) < 3 and scheduled_departures:
+                gtfs_departures = [
+                    {
+                        "expected": leg["departure_time"].isoformat(),
+                        "aimed": leg["departure_time"].isoformat(),
+                        "destination": direction,
+                        "line": line_name,
+                        "source": "GTFS",
+                    }
+                    for leg in scheduled_departures
+                ]
+                rt_departures = self._merge_departures(
+                    rt_departures,
+                    gtfs_departures,
+                    limit=3,
+                )
+                used_src = SOURCE_MIXED
+        else:
+            # --- Tentative 2 : index GTFS avec filtre direction_id ---
             scheduled = (
                 scheduled_departures[0]
                 if scheduled_departures
@@ -399,6 +438,7 @@ class JourneySimulator:
                     "aimed": leg["departure_time"].isoformat(),
                     "destination": direction,
                     "line": line_name,
+                    "source": "GTFS",
                 }
                 for leg in scheduled_departures
             ]
@@ -415,7 +455,7 @@ class JourneySimulator:
             stop_id_to=stop_to,
             station_from=station_from,
             station_to=station_to,
-            edge_type="travel" if used_src != SOURCE_STATIC else "walk",
+            edge_type="travel",
             direction=direction,
             departure_time=departure_dt,
             arrival_time=arrival_dt,
@@ -492,36 +532,11 @@ class JourneySimulator:
 
     def _get_direction(self, u: str, v: str, edge: dict) -> str:
         """
-        Recupere la destination affichee pour une arete orientee u->v.
+        Recupere la destination affichee pour un arc orienté u→v.
 
-        graph_builder stocke les destinations de deux facons :
-          - destination_{node_u}_{node_v} : cle orientee, mais node_u et node_v
-            sont dans l ordre canonique min/max, pas l ordre du chemin parcouru.
-            Si on parcourt v->u (sens inverse), la cle ne matche pas.
-          - destination_dir{direction_id} : independant de l ordre des noeuds,
-            fiable des qu on connait le direction_id oriente du chemin.
-
-        Strategie :
-          1. Lire direction_id_{u}_{v} (oriente depuis le chemin).
-          2. Si trouve -> lire destination_dir{direction_id} -> fiable.
-          3. Sinon essayer destination_{u}_{v} direct.
-          4. Sinon fallback sur destination (sens majoritaire, peut etre faux).
+        DiGraph : l'arc porte directement les bons attributs pour le sens
+        de circulation. Lecture directe de edge.get("destination").
         """
-        # Etape 1 : recuperer le direction_id oriente u->v
-        dir_id = edge.get(f"direction_id_{u}_{v}")
-
-        # Etape 2 : si on a le direction_id -> lire la destination correspondante
-        if dir_id is not None:
-            dest = edge.get(f"destination_dir{int(dir_id)}")
-            if dest:
-                return str(dest)
-
-        # Etape 3 : cle directe (fonctionne si u < v alphabetiquement)
-        dest = edge.get(f"destination_{u}_{v}")
-        if dest:
-            return str(dest)
-
-        # Etape 4 : fallback - peut retourner le mauvais sens sur les lignes a branches
         return str(edge.get("destination") or "")
 
     @staticmethod
@@ -606,26 +621,84 @@ class JourneySimulator:
         return valid
     
     @staticmethod
+    def _normalize_time_to_minute(iso_str: str) -> tuple[int, int, int, int, int] | None:
+        if not iso_str:
+            return None
+        try:
+            if iso_str.endswith('Z'):
+                iso_str = iso_str[:-1] + '+00:00'
+            dt = datetime.fromisoformat(iso_str)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc)
+            return (dt.year, dt.month, dt.day, dt.hour, dt.minute)
+        except Exception:
+            return None
+
+    @staticmethod
     def _merge_departures(
         realtime: list[dict],
         scheduled: list[dict],
         limit: int = DISPLAY_DEPARTURES,
     ) -> list[dict]:
 
-        merged = realtime.copy()
+        # Trier d'abord les départs temps réel par heure croissante
+        realtime_sorted = sorted(
+            realtime,
+            key=lambda d: d.get("expected") or d.get("aimed")
+        )
 
-        existing = {
-            dep.get("expected") or dep.get("aimed")
-            for dep in realtime
-        }
+        merged = realtime_sorted.copy()
 
+        # Trouver la date/heure du dernier départ réel
+        latest_rt_dt = None
+        if realtime_sorted:
+            last_dep = realtime_sorted[-1]
+            last_time_str = last_dep.get("expected") or last_dep.get("aimed")
+            if last_time_str:
+                try:
+                    if last_time_str.endswith('Z'):
+                        last_time_str = last_time_str[:-1] + '+00:00'
+                    latest_rt_dt = datetime.fromisoformat(last_time_str)
+                    if latest_rt_dt.tzinfo is not None:
+                        latest_rt_dt = latest_rt_dt.astimezone(timezone.utc)
+                except Exception:
+                    latest_rt_dt = None
+
+        existing = set()
+        for dep in realtime_sorted:
+            key_str = dep.get("expected") or dep.get("aimed")
+            norm = JourneySimulator._normalize_time_to_minute(key_str)
+            if norm:
+                existing.add(norm)
+
+        # Ajouter les départs théoriques (GTFS) qui sont strictement après le dernier temps réel
         for dep in scheduled:
+            key_str = dep.get("expected") or dep.get("aimed")
+            norm = JourneySimulator._normalize_time_to_minute(key_str)
 
-            key = dep.get("expected") or dep.get("aimed")
+            if norm:
+                try:
+                    if key_str.endswith('Z'):
+                        key_str = key_str[:-1] + '+00:00'
+                    dep_dt = datetime.fromisoformat(key_str)
+                    if dep_dt.tzinfo is not None:
+                        dep_dt = dep_dt.astimezone(timezone.utc)
+                except Exception:
+                    dep_dt = None
 
-            if key not in existing:
-                merged.append(dep)
-                existing.add(key)
+                # Ignorer si le départ GTFS est antérieur ou égal au dernier temps réel
+                if latest_rt_dt and dep_dt:
+                    if dep_dt <= latest_rt_dt:
+                        continue
+
+                if norm not in existing:
+                    merged.append(dep)
+                    existing.add(norm)
+            else:
+                # Fallback string comparison en cas d'erreur de parsing
+                key = dep.get("expected") or dep.get("aimed")
+                if key not in {d.get("expected") or d.get("aimed") for d in merged}:
+                    merged.append(dep)
 
         merged.sort(
             key=lambda d: d.get("expected") or d.get("aimed")

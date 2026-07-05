@@ -33,13 +33,17 @@ from walking_service import (
     haversine_m,
 )
 from prim_cache import SOURCE_STATIC, SOURCE_GTFS, SOURCE_PRIM, SOURCE_MIXED
+from temporal_routing import (
+    METRO_CO2E_G_PER_PASSENGER_KM,
+    compute_route_distance_km,
+)
 
 
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
 
-MAX_NEARBY_STATIONS   = 3    # stations candidates de chaque côté
+MAX_NEARBY_STATIONS   = 2    # stations candidates de chaque côté
 MAX_METRO_OPTIONS     = 3    # options Dijkstra par paire de stations
 MAX_TOTAL_OPTIONS     = 5    # options retournées à l'utilisateur
 NEARBY_RADIUS_KM      = 1.2  # rayon de recherche des stations proches
@@ -84,6 +88,9 @@ class AddressRouteOption:
             (walk_from_last.distance_m if walk_from_last else 0)
         )
         self.realtime_source      = journey.realtime_source if journey else SOURCE_STATIC
+
+        self.distance_km          = 0.0
+        self.co2e_g               = 0.0
 
         # Heure de départ et d'arrivée finales
         if journey:
@@ -145,17 +152,95 @@ def compute_address_route(
     if departure_time.tzinfo is None:
         departure_time = departure_time.replace(tzinfo=timezone.utc)
 
-    # --- 1. Géocodage ---
-    print(f"[ADDRESS ROUTING] Géocodage : '{origin_address}' → '{destination_address}'")
-    origin = geocode(origin_address)
-    if origin is None:
-        print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse de départ : '{origin_address}'")
-        return []
+    # --- 1. Résolution de l'origine (station ou adresse) ---
+    origin_nodes = find_nodes_by_station_name(graph, origin_address)
+    if origin_nodes:
+        node_data = graph.nodes[origin_nodes[0]]
+        origin = GeocodedAddress(
+            label=node_data["station_name"],
+            lat=node_data.get("lat", 0.0),
+            lon=node_data.get("lon", 0.0),
+            score=1.0,
+            city="Paris",
+            postcode="",
+        )
+        stations_near_origin = [
+            NearbyStation(
+                node_id=origin_nodes[0],
+                station_name=node_data["station_name"],
+                lat=node_data.get("lat", 0.0),
+                lon=node_data.get("lon", 0.0),
+                distance_m=0.0,
+                walk_leg=WalkLeg(
+                    from_label=node_data["station_name"],
+                    to_label=node_data["station_name"],
+                    from_lat=node_data.get("lat", 0.0),
+                    from_lon=node_data.get("lon", 0.0),
+                    to_lat=node_data.get("lat", 0.0),
+                    to_lon=node_data.get("lon", 0.0),
+                    distance_m=0.0,
+                    duration_seconds=0,
+                    geometry=[],
+                    source="haversine",
+                )
+            )
+        ]
+    else:
+        origin = geocode(origin_address)
+        if origin is None:
+            print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse de départ : '{origin_address}'")
+            return []
+        stations_near_origin = find_nearby_stations(
+            origin.lat, origin.lon, graph,
+            max_results=MAX_NEARBY_STATIONS,
+            radius_km=NEARBY_RADIUS_KM,
+            use_osrm=use_osrm,
+        )
 
-    destination = geocode(destination_address)
-    if destination is None:
-        print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse d'arrivée : '{destination_address}'")
-        return []
+    # --- 2. Résolution de la destination (station ou adresse) ---
+    dest_nodes = find_nodes_by_station_name(graph, destination_address)
+    if dest_nodes:
+        node_data = graph.nodes[dest_nodes[0]]
+        destination = GeocodedAddress(
+            label=node_data["station_name"],
+            lat=node_data.get("lat", 0.0),
+            lon=node_data.get("lon", 0.0),
+            score=1.0,
+            city="Paris",
+            postcode="",
+        )
+        stations_near_dest = [
+            NearbyStation(
+                node_id=dest_nodes[0],
+                station_name=node_data["station_name"],
+                lat=node_data.get("lat", 0.0),
+                lon=node_data.get("lon", 0.0),
+                distance_m=0.0,
+                walk_leg=WalkLeg(
+                    from_label=node_data["station_name"],
+                    to_label=node_data["station_name"],
+                    from_lat=node_data.get("lat", 0.0),
+                    from_lon=node_data.get("lon", 0.0),
+                    to_lat=node_data.get("lat", 0.0),
+                    to_lon=node_data.get("lon", 0.0),
+                    distance_m=0.0,
+                    duration_seconds=0,
+                    geometry=[],
+                    source="haversine",
+                )
+            )
+        ]
+    else:
+        destination = geocode(destination_address)
+        if destination is None:
+            print(f"[ADDRESS ROUTING] Impossible de géocoder l'adresse d'arrivée : '{destination_address}'")
+            return []
+        stations_near_dest = find_nearby_stations(
+            destination.lat, destination.lon, graph,
+            max_results=MAX_NEARBY_STATIONS,
+            radius_km=NEARBY_RADIUS_KM,
+            use_osrm=use_osrm,
+        )
 
     print(f"[ADDRESS ROUTING] {origin.label} ({origin.lat:.4f},{origin.lon:.4f})"
           f" → {destination.label} ({destination.lat:.4f},{destination.lon:.4f})")
@@ -163,7 +248,7 @@ def compute_address_route(
     options: list[AddressRouteOption] = []
     simulator = JourneySimulator(graph, graph_data)
 
-    # --- 2. Option 100% à pied si assez proche ---
+    # --- 3. Option 100% à pied si assez proche ---
     if is_walkable(origin.lat, origin.lon, destination.lat, destination.lon):
         walk_only = compute_walk_leg(
             origin.lat, origin.lon,
@@ -172,7 +257,7 @@ def compute_address_route(
             to_label=destination.label,
             use_osrm=use_osrm,
         )
-        options.append(AddressRouteOption(
+        opt_walk = AddressRouteOption(
             option_index=0,
             origin=origin,
             destination=destination,
@@ -180,22 +265,11 @@ def compute_address_route(
             journey=None,
             walk_from_last=None,
             is_walk_only=True,
-        ))
+        )
+        opt_walk.distance_km = round(walk_only.distance_m / 1000.0, 2)
+        opt_walk.co2e_g = 0.0
+        options.append(opt_walk)
         print(f"[ADDRESS ROUTING] Option à pied : {walk_only.duration_seconds // 60} min, {walk_only.distance_m:.0f} m")
-
-    # --- 3. Stations proches de chaque point ---
-    stations_near_origin = find_nearby_stations(
-        origin.lat, origin.lon, graph,
-        max_results=MAX_NEARBY_STATIONS,
-        radius_km=NEARBY_RADIUS_KM,
-        use_osrm=use_osrm,
-    )
-    stations_near_dest = find_nearby_stations(
-        destination.lat, destination.lon, graph,
-        max_results=MAX_NEARBY_STATIONS,
-        radius_km=NEARBY_RADIUS_KM,
-        use_osrm=use_osrm,
-    )
 
     if not stations_near_origin:
         print("[ADDRESS ROUTING] Aucune station dans le rayon de l'origine")
@@ -217,37 +291,6 @@ def compute_address_route(
             # Ignorer si même station physique
             if src_station.station_name == dst_station.station_name:
                 continue
-
-            walk_in  = src_station.walk_leg
-            walk_out = dst_station.walk_leg
-
-            if walk_in is None or walk_out is None:
-                continue
-
-            # Calculer l'heure à laquelle on arrive à la station de départ
-            metro_departure = departure_time + timedelta(seconds=walk_in.duration_seconds)
-
-            # Mise à jour des labels de marche
-            walk_in  = WalkLeg(
-                from_label=origin.label,
-                to_label=src_station.station_name,
-                from_lat=origin.lat, from_lon=origin.lon,
-                to_lat=src_station.lat, to_lon=src_station.lon,
-                distance_m=walk_in.distance_m,
-                duration_seconds=walk_in.duration_seconds,
-                geometry=walk_in.geometry,
-                source=walk_in.source,
-            )
-            walk_out = WalkLeg(
-                from_label=dst_station.station_name,
-                to_label=destination.label,
-                from_lat=dst_station.lat, from_lon=dst_station.lon,
-                to_lat=destination.lat, to_lon=destination.lon,
-                distance_m=walk_out.distance_m,
-                duration_seconds=walk_out.duration_seconds,
-                geometry=walk_out.geometry,
-                source=walk_out.source,
-            )
 
             # Dijkstra entre les deux stations
             try:
@@ -271,6 +314,64 @@ def compute_address_route(
                     continue
                 seen_paths.add(path_key)
 
+                # Obtenir les coordonnées exactes des quais de métro de départ et d'arrivée pour ce trajet spécifique
+                start_node_data = graph.nodes[path[0]]
+                end_node_data = graph.nodes[path[-1]]
+
+                start_lat = start_node_data.get("lat", src_station.lat)
+                start_lon = start_node_data.get("lon", src_station.lon)
+                end_lat = end_node_data.get("lat", dst_station.lat)
+                end_lon = end_node_data.get("lon", dst_station.lon)
+
+                # Ajuster géométriquement le segment de marche de départ (sans nouvel appel HTTP lent)
+                walk_in = src_station.walk_leg
+                diff_in = haversine_m(src_station.lat, src_station.lon, start_lat, start_lon)
+                walk_in_dist = walk_in.distance_m + diff_in
+                walk_in_dur = walk_duration_seconds(walk_in_dist)
+                
+                walk_in_geom = list(walk_in.geometry)
+                if walk_in_geom:
+                    walk_in_geom.append((start_lat, start_lon))
+                else:
+                    walk_in_geom = [(origin.lat, origin.lon), (start_lat, start_lon)]
+
+                walk_in_actual = WalkLeg(
+                    from_label=origin.label,
+                    to_label=src_station.station_name,
+                    from_lat=origin.lat, from_lon=origin.lon,
+                    to_lat=start_lat, to_lon=start_lon,
+                    distance_m=walk_in_dist,
+                    duration_seconds=walk_in_dur,
+                    geometry=walk_in_geom,
+                    source=walk_in.source,
+                )
+
+                # Ajuster géométriquement le segment de marche d'arrivée (sans nouvel appel HTTP lent)
+                walk_out = dst_station.walk_leg
+                diff_out = haversine_m(end_lat, end_lon, dst_station.lat, dst_station.lon)
+                walk_out_dist = walk_out.distance_m + diff_out
+                walk_out_dur = walk_duration_seconds(walk_out_dist)
+
+                walk_out_geom = list(reversed(walk_out.geometry))
+                if walk_out_geom:
+                    walk_out_geom.insert(0, (end_lat, end_lon))
+                else:
+                    walk_out_geom = [(end_lat, end_lon), (destination.lat, destination.lon)]
+
+                walk_out_actual = WalkLeg(
+                    from_label=dst_station.station_name,
+                    to_label=destination.label,
+                    from_lat=end_lat, from_lon=end_lon,
+                    to_lat=destination.lat, to_lon=destination.lon,
+                    distance_m=walk_out_dist,
+                    duration_seconds=walk_out_dur,
+                    geometry=walk_out_geom,
+                    source=walk_out.source,
+                )
+
+                # Calculer l'heure réelle de départ du métro après la marche
+                metro_departure = departure_time + timedelta(seconds=walk_in_actual.duration_seconds)
+
                 # Simulation temporelle du trajet métro
                 journey = simulator.simulate(
                     path,
@@ -280,28 +381,23 @@ def compute_address_route(
                 )
 
                 # Injecter les legs de marche dans le SimulatedJourney
-                walk_in_leg  = _walk_leg_to_simulated(walk_in, departure_time)
-                walk_out_leg = _walk_leg_to_simulated(walk_out, journey.arrival_time)
+                opt_departure_time = journey.departure_time - timedelta(seconds=walk_in_actual.duration_seconds)
+                walk_in_leg  = _walk_leg_to_simulated(walk_in_actual, opt_departure_time)
+                walk_out_leg = _walk_leg_to_simulated(walk_out_actual, journey.arrival_time)
                 journey.legs = [walk_in_leg] + journey.legs + [walk_out_leg]
 
                 opt = AddressRouteOption(
                     option_index=len(options),
                     origin=origin,
                     destination=destination,
-                    walk_to_first=walk_in,
+                    walk_to_first=walk_in_actual,
                     journey=journey,
-                    walk_from_last=walk_out,
+                    walk_from_last=walk_out_actual,
                 )
+                metro_dist = compute_route_distance_km(graph, path)
+                opt.distance_km = round(metro_dist + (opt.distance_walk_m / 1000.0), 2)
+                opt.co2e_g = round(metro_dist * METRO_CO2E_G_PER_PASSENGER_KM, 1)
                 options.append(opt)
-
-                if len(options) >= max_options + 1:  # +1 pour l'option à pied éventuelle
-                    break
-
-            if len(options) >= max_options + 1:
-                break
-
-        if len(options) >= max_options + 1:
-            break
 
     # --- 5. Trier par durée totale et renuméroter ---
     options.sort(key=lambda o: o.total_seconds)

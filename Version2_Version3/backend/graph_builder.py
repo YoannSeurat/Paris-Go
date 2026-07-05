@@ -47,6 +47,8 @@ from itertools import combinations, islice
 import networkx as nx
 import pandas as pd
 
+from config import GRAPH_PICKLE, GRAPH_META
+
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
@@ -54,15 +56,14 @@ import pandas as pd
 DEFAULT_TRANSFER_TIME = 120  # secondes
 
 CACHE_DIR    = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'data')
-GRAPH_PICKLE = os.path.join(CACHE_DIR, 'metro_graph.pkl')
-GRAPH_META   = os.path.join(CACHE_DIR, 'graph_meta.json')
+
 
 
 # ---------------------------------------------------------------------------
 # Cache graphe
 # ---------------------------------------------------------------------------
 
-def load_graph_from_cache(gtfs_last_modified: str | None) -> nx.Graph | None:
+def load_graph_from_cache(gtfs_last_modified: str | None) -> nx.DiGraph | None:
     """
     Charge le graphe depuis le pickle si le Last-Modified GTFS n'a pas changé.
     Retourne None si le cache est absent ou périmé.
@@ -82,11 +83,11 @@ def load_graph_from_cache(gtfs_last_modified: str | None) -> nx.Graph | None:
     with open(GRAPH_PICKLE, 'rb') as f:
         graph = pickle.load(f)
 
-    print(f"[GRAPH CACHE] {graph.number_of_nodes()} nœuds | {graph.number_of_edges()} arêtes")
+    print(f"[GRAPH CACHE] {graph.number_of_nodes()} nœuds | {graph.number_of_edges()} arcs")
     return graph
 
 
-def save_graph_to_cache(graph: nx.Graph, gtfs_last_modified: str | None):
+def save_graph_to_cache(graph: nx.DiGraph, gtfs_last_modified: str | None):
     """Sérialise le graphe et sauvegarde le Last-Modified GTFS associé."""
     os.makedirs(CACHE_DIR, exist_ok=True)
 
@@ -96,7 +97,7 @@ def save_graph_to_cache(graph: nx.Graph, gtfs_last_modified: str | None):
     with open(GRAPH_META, 'w', encoding='utf-8') as f:
         json.dump({'gtfs_last_modified': gtfs_last_modified}, f, indent=2)
 
-    print(f"[GRAPH CACHE] Graphe sauvegardé ({graph.number_of_nodes()} nœuds | {graph.number_of_edges()} arêtes)")
+    print(f"[GRAPH CACHE] Graphe sauvegardé ({graph.number_of_nodes()} nœuds | {graph.number_of_edges()} arcs)")
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +140,7 @@ def resolve_physical_station(stops_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_nodes(
-    graph: nx.Graph,
+    graph: nx.DiGraph,
     stops_df: pd.DataFrame,
     stop_to_routes: dict,
     route_short_names: dict,
@@ -162,6 +163,15 @@ def build_nodes(
         if isinstance(row, pd.DataFrame):
             row = row.iloc[0]
 
+        wheelchair_boarding = 0
+        if 'wheelchair_boarding' in row:
+            val = row['wheelchair_boarding']
+            if pd.notna(val):
+                try:
+                    wheelchair_boarding = int(val)
+                except ValueError:
+                    pass
+
         for route_id in route_ids:
             node_id = make_node_id(str(stop_id), str(route_id))
             graph.add_node(
@@ -175,6 +185,7 @@ def build_nodes(
                 physical_station=str(row.get("physical_station", stop_id)),
                 lat=row.get('stop_lat'),
                 lon=row.get('stop_lon'),
+                wheelchair_boarding=wheelchair_boarding,
             )
 
 
@@ -277,67 +288,47 @@ def extract_directed_edge_info(
 
 
 def build_line_edges(
-    graph: nx.Graph,
+    graph: nx.DiGraph,
     stop_times_df: pd.DataFrame,
     trips_df: pd.DataFrame,
     route_short_names: dict,
 ):
     """
-    Arêtes intra-ligne avec edge_type="travel".
-    Les arêtes sont non-orientées (NetworkX Graph) mais chaque sens est calculé
-    séparément pour récupérer la destination correcte.
-
-    Pour une paire (u, v) avec deux sens possibles, on stocke les deux destinations.
-    L'arête garde la destination du sens majoritaire (le plus commun en termes de trips).
+    Arcs intra-ligne avec edge_type="travel".
+    Avec un DiGraph, chaque sens (u→v, direction_id) crée directement son
+    propre arc avec ses attributs. Plus de logique canonique min/max, plus
+    de clés direction_id_{u}_{v} ni destination_{u}_{v}.
     """
     edge_info = extract_directed_edge_info(stop_times_df, trips_df)
 
-    # Regrouper (u,v) indépendamment du sens pour construire l'arête non-orientée
-    # On stocke les infos des deux sens pour l'affichage d'itinéraire
-    canonical: dict[tuple, dict] = {}
     for (u, v, route_id, direction_id), info in edge_info.items():
+    
         node_u = make_node_id(u, route_id)
         node_v = make_node_id(v, route_id)
 
         if not (graph.has_node(node_u) and graph.has_node(node_v)):
             continue
 
-        # Clé canonique non-orientée
-        key = (min(node_u, node_v), max(node_u, node_v), route_id)
-
-        if key not in canonical:
-            canonical[key] = {
-                "weight":      info["weight"],
-                "base_weight": info["weight"],
-                "edge_type":   "travel",
-                "route_id":    route_id,
-                "line_name":   route_short_names.get(route_id, route_id),
-                # On stocke les destinations des deux sens
-                f"destination_dir{direction_id}": info["destination"],
-                "destination":  info["destination"],
-                "direction_id": direction_id,
-                f"destination_{node_u}_{node_v}": info["destination"],
-                f"direction_id_{node_u}_{node_v}": direction_id,
-            }
-        else:
-            # Deuxième sens : moyenne des poids, on ajoute la destination
-            existing = canonical[key]
-            avg_w = (existing["weight"] + info["weight"]) // 2
-            existing["weight"]      = avg_w
-            existing["base_weight"] = avg_w
-            existing[f"destination_dir{direction_id}"] = info["destination"]
-            existing[f"destination_{node_u}_{node_v}"] = info["destination"]
-            existing[f"direction_id_{node_u}_{node_v}"] = direction_id
-
-    for (node_u, node_v, _), attrs in canonical.items():
-        graph.add_edge(node_u, node_v, **attrs)
+        # Chaque arc orienté u→v porte directement ses propres attributs.
+        # Pas de fusion des deux sens, pas de clé canonique.
+        graph.add_edge(
+            node_u,
+            node_v,
+            weight=info["weight"],
+            base_weight=info["weight"],
+            edge_type="travel",
+            route_id=route_id,
+            line_name=route_short_names.get(route_id, route_id),
+            destination=info["destination"],
+            direction_id=direction_id,
+        )
 
 
 # ---------------------------------------------------------------------------
 # Construction des arêtes de correspondance (edge_type="transfer")
 # ---------------------------------------------------------------------------
 
-def build_transfer_edges(graph: nx.Graph, transfers_df: pd.DataFrame | None, transfer_time: int = DEFAULT_TRANSFER_TIME):
+def build_transfer_edges(graph: nx.DiGraph, transfers_df: pd.DataFrame | None, transfer_time: int = DEFAULT_TRANSFER_TIME):
     """
     Arêtes de correspondance entre nœuds de la même station physique
     mais de lignes différentes.
@@ -365,46 +356,38 @@ def build_transfer_edges(graph: nx.Graph, transfers_df: pd.DataFrame | None, tra
         _add_transfer_edges_for_station(graph, node_list, transfers_dict, transfer_time)
 
 
-def _add_transfer_edges_for_station(graph: nx.Graph, node_list: list[str], transfers_dict: dict, transfer_time: int):
+def _add_transfer_edges_for_station(graph: nx.DiGraph, node_list: list[str], transfers_dict: dict, transfer_time: int):
     from temporal_routing import haversine_distance, PEDESTRIAN_SPEED_MS
-    
+
     for ni, nj in combinations(node_list, 2):
-        # Pas de correspondance entre deux nœuds de la même ligne
-        if graph.nodes[ni]["route_id"] == graph.nodes[nj]["route_id"]:
-            continue
-        if not graph.has_edge(ni, nj):
-            stop_i = graph.nodes[ni]["stop_id"]
-            stop_j = graph.nodes[nj]["stop_id"]
-            
-            t_time = transfers_dict.get((stop_i, stop_j))
-            if t_time is None:
-                t_time = transfers_dict.get((stop_j, stop_i))
-                
-            if t_time is not None:
-                weight = t_time
-                is_real = True
+        stop_i = graph.nodes[ni]["stop_id"]
+        stop_j = graph.nodes[nj]["stop_id"]
+
+        t_time = transfers_dict.get((stop_i, stop_j)) or transfers_dict.get((stop_j, stop_i))
+
+        if t_time is not None:
+            weight = t_time
+            is_real = True
+        else:
+            lat_i = graph.nodes[ni].get("lat")
+            lon_i = graph.nodes[ni].get("lon")
+            lat_j = graph.nodes[nj].get("lat")
+            lon_j = graph.nodes[nj].get("lon")
+
+            if None not in (lat_i, lon_i, lat_j, lon_j):
+                dist = haversine_distance(float(lat_i), float(lon_i), float(lat_j), float(lon_j))
+                walking_time = int(dist / PEDESTRIAN_SPEED_MS) if dist > 0 else 0
+                weight = walking_time + 30
             else:
-                lat_i = graph.nodes[ni].get("lat")
-                lon_i = graph.nodes[ni].get("lon")
-                lat_j = graph.nodes[nj].get("lat")
-                lon_j = graph.nodes[nj].get("lon")
-                
-                if None not in (lat_i, lon_i, lat_j, lon_j):
-                    dist = haversine_distance(float(lat_i), float(lon_i), float(lat_j), float(lon_j))
-                    walking_time = int(dist / PEDESTRIAN_SPEED_MS) if dist > 0 else 0
-                    weight = walking_time + 30
-                else:
-                    weight = transfer_time
-                is_real = False
-                
-            graph.add_edge(
-                ni,
-                nj,
-                weight=weight,
-                base_weight=weight,
-                edge_type="transfer",
-                is_real_transfer=is_real,
-            )
+                weight = transfer_time
+            is_real = False
+
+        attrs = dict(weight=weight, base_weight=weight, edge_type="transfer", is_real_transfer=is_real)
+        # DiGraph : correspondance dans les deux sens (on peut changer de quai dans les deux directions)
+        if not graph.has_edge(ni, nj):
+            graph.add_edge(ni, nj, **attrs)
+        if not graph.has_edge(nj, ni):
+            graph.add_edge(nj, ni, **attrs)
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +398,7 @@ def build_networkx_graph(
     graph_data: dict,
     gtfs_last_modified: str | None = None,
     transfer_time: int = DEFAULT_TRANSFER_TIME,
-) -> nx.Graph:
+) -> nx.DiGraph:
     """
     Construit le graphe depuis des données GTFS déjà chargées en mémoire.
     Tente d'abord le cache pickle, reconstruit si nécessaire.
@@ -459,7 +442,7 @@ def build_networkx_graph(
     total_nodes_expected = sum(len(r) for r in stop_to_routes.values())
     print(f"[GRAPH] {len(stop_to_routes)} stops -> {total_nodes_expected} noeuds attendus (stop x ligne)")
 
-    graph = nx.Graph()
+    graph = nx.DiGraph()
 
     # Nœuds
     build_nodes(graph, stops_df, stop_to_routes, route_short_names)
@@ -467,12 +450,26 @@ def build_networkx_graph(
 
     # Arêtes de trajet
     build_line_edges(graph, stop_times_df, trips_df, route_short_names)
-    print(f"[GRAPH] Arêtes après lignes : {graph.number_of_edges()}")
+    print(f"[GRAPH] Arcs après lignes : {graph.number_of_edges()}")
 
     # Arêtes de correspondance
     transfers_df = graph_data.get("transfers")
     build_transfer_edges(graph, transfers_df, transfer_time)
-    print(f"[GRAPH] Arêtes totales (travel + transfer) : {graph.number_of_edges()}")
+    print(f"[GRAPH] Arcs totaux (travel + transfer) : {graph.number_of_edges()}")
+    for u, v, data in list(graph.edges(data=True)):
+        if data.get("edge_type") != "travel":
+            continue
+
+        station_u = graph.nodes[u].get("station_name")
+        station_v = graph.nodes[v].get("station_name")
+
+        if (
+            (station_u == "Porte d'Auteuil" and station_v == "Michel-Ange - Molitor")
+            or
+            (station_u == "Michel-Ange - Molitor" and station_v == "Porte d'Auteuil")
+        ):
+            graph.remove_edge(u, v)
+    print(f"[GRAPH] Arcs totaux (travel + transfer) : {graph.number_of_edges()}")
 
     # Stocker les noms de lignes au niveau du graphe (lecture rapide)
     graph.graph["route_names"] = route_short_names
@@ -485,7 +482,7 @@ def get_or_build_graph(
     gtfs_last_modified: str | None,
     load_gtfs_callback,
     transfer_time: int = DEFAULT_TRANSFER_TIME,
-) -> nx.Graph:
+) -> nx.DiGraph:
     """
     Point d'entrée principal.
 
@@ -510,21 +507,21 @@ def get_or_build_graph(
 # Mise à jour des poids (temps réel)
 # ---------------------------------------------------------------------------
 
-def update_edge_weight(graph: nx.Graph, u: str, v: str, new_weight: int):
-    """Met à jour le poids d'une arête (simulation temps réel)."""
+def update_edge_weight(graph: nx.DiGraph, u: str, v: str, new_weight: int):
+    """Met à jour le poids d'un arc orienté u→v (simulation temps réel)."""
     if graph.has_edge(u, v):
         graph[u][v]['weight'] = new_weight
     else:
-        print(f"[RT] Arête inconnue : {u} <-> {v}")
+        print(f"[RT] Arc inconnu : {u} -> {v}")
 
 
-def reset_edge_weight(graph: nx.Graph, u: str, v: str):
-    """Remet le poids d'une arête à sa valeur GTFS statique."""
+def reset_edge_weight(graph: nx.DiGraph, u: str, v: str):
+    """Remet le poids d'un arc à sa valeur GTFS statique."""
     if graph.has_edge(u, v):
         graph[u][v]['weight'] = graph[u][v]['base_weight']
 
 
-def reset_all_weights(graph: nx.Graph):
+def reset_all_weights(graph: nx.DiGraph):
     """Remet tous les poids à leur valeur statique."""
     for u, v, data in graph.edges(data=True):
         data['weight'] = data['base_weight']
@@ -534,7 +531,7 @@ def reset_all_weights(graph: nx.Graph):
 # Recherche d'itinéraire (autonome, sans GTFS)
 # ---------------------------------------------------------------------------
 
-def find_nodes_by_station_name(graph: nx.Graph, name: str) -> list[str]:
+def find_nodes_by_station_name(graph: nx.DiGraph, name: str) -> list[str]:
     """Tous les node_ids dont le nom de station correspond (insensible à la casse)."""
     name_lower = name.lower().strip()
     return [
@@ -545,12 +542,12 @@ def find_nodes_by_station_name(graph: nx.Graph, name: str) -> list[str]:
 
 
 def shortest_path(
-    graph: nx.Graph,
+    graph: nx.DiGraph,
     source_id: str,
     target_id: str,
 ) -> tuple[int, list[str]]:
     """
-    Dijkstra NetworkX.
+    Dijkstra NetworkX sur DiGraph.
     source_id / target_id : node_ids "{stop_id}::{route_id}"
     Retourne (durée_secondes, chemin_node_ids).
     """
@@ -560,7 +557,7 @@ def shortest_path(
 
 
 def shortest_path_by_name(
-    graph: nx.Graph,
+    graph: nx.DiGraph,
     source_name: str,
     target_name: str,
 ) -> tuple[int, list[str]] | None:
@@ -596,7 +593,7 @@ def shortest_path_by_name(
 
 
 def _enumerate_path_candidates(
-    graph: nx.Graph,
+    graph: nx.DiGraph,
     source_nodes: list[str],
     target_nodes: list[str],
     max_options: int,
@@ -642,9 +639,11 @@ def _enumerate_path_candidates(
         if len(candidates) >= max_options:
             break
 
-        # Pénaliser les arêtes du chemin trouvé pour encourager d'autres alternatives
+        # Pénaliser les arcs du chemin trouvé pour encourager d'autres alternatives.
+        # Sur un DiGraph, l'arc u→v est distinct de v→u : on pénalise uniquement
+        # l'arc dans le sens emprunté.
         for u, v in zip(best_path[:-1], best_path[1:]):
-            edge_key = (min(u, v), max(u, v))
+            edge_key = (u, v)
             if edge_key not in original_weights:
                 original_weights[edge_key] = graph[u][v].get("weight", 1)
             # Ajoute une pénalité de 30 minutes (1800 secondes)
@@ -660,7 +659,7 @@ def _enumerate_path_candidates(
 
 
 def shortest_path_options_by_name(
-    graph: nx.Graph,
+    graph: nx.DiGraph,
     source_name: str,
     target_name: str,
     max_options: int = 5,
@@ -684,7 +683,55 @@ def shortest_path_options_by_name(
 # Formatage et affichage d'itinéraire (autonome, sans GTFS)
 # ---------------------------------------------------------------------------
 
-def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
+def _find_terminus(graph: nx.DiGraph, last_node: str, prev_node: str, route_id: str) -> str | None:
+    """
+    Trouve le terminus réel d'une ligne en parcourant le graphe depuis
+    `last_node` dans le sens `prev_node → last_node`, jusqu'à ce qu'il
+    n'y ait plus de successeur sur la même ligne dans ce sens.
+
+    Avec un DiGraph, graph.successors(current) ne retourne que les voisins
+    en avant dans le sens de circulation — plus de risque de repartir en
+    arrière comme avec un Graph non orienté.
+
+    Fonctionne pour les lignes linéaires et les lignes à embranchement
+    (7, 13, 3B, 7B) : on suit physiquement le chemin emprunté.
+
+    Paramètres :
+        last_node  : dernier nœud du segment sur cette ligne dans le path
+        prev_node  : avant-dernier nœud du segment (exclure pour ne pas revenir)
+        route_id   : identifiant GTFS de la ligne
+
+    Retourne le `station_name` du terminus trouvé, ou None si introuvable.
+    """
+    current = last_node
+    visited = {prev_node, last_node}
+
+    for _ in range(200):   # borne de sécurité (ligne 14 : ~28 stations)
+        next_node = None
+        # successors() = uniquement les voisins dans le sens de l'arc → pas de retour arrière
+        for neighbor in graph.successors(current):
+            if neighbor in visited:
+                continue
+            edge = graph[current][neighbor]
+            if edge.get("edge_type") != "travel":
+                continue
+            if graph.nodes[neighbor].get("route_id") != route_id:
+                continue
+            next_node = neighbor
+            break
+
+        if next_node is None:
+            # Bout de ligne : current est le terminus
+            return graph.nodes[current].get("station_name")
+
+        visited.add(next_node)
+        current = next_node
+
+    # Sécurité : ne devrait pas arriver sur le réseau métro parisien
+    return graph.nodes[current].get("station_name")
+
+
+def format_path(graph: nx.DiGraph, path: list[str]) -> list[dict]:
     """
     Transforme une liste de node_ids en étapes lisibles.
 
@@ -702,7 +749,50 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
         "destination":  str | None,   # direction affichée (arêtes travel)
         "direction_id": int | None,
       }
+
+    La destination est calculée en parcourant physiquement le graphe
+    jusqu'au bout de la ligne dans le sens emprunté (_find_terminus),
+    ce qui garantit le bon terminus même sur les lignes à embranchement
+    (7, 13, 3B, 7B) où la valeur pré-stockée sur l'arête est ambiguë.
     """
+    # Pré-calcul des terminus par segment de ligne :
+    # on identifie d'abord les plages [début, fin] de chaque segment travel
+    # sur la même ligne, pour savoir depuis quel nœud parcourir jusqu'au bout.
+    # Un segment = suite consécutive de nœuds sur le même route_id reliés
+    # par des arêtes travel.
+    segment_terminus: dict[int, str | None] = {}   # index de début → terminus
+
+    i = 0
+    while i < len(path):
+        node = path[i]
+        route_id = graph.nodes[node].get("route_id")
+        if i == 0:
+            i += 1
+            continue
+        edge = graph[path[i - 1]][node]
+        if edge.get("edge_type") != "travel":
+            i += 1
+            continue
+
+        # Début d'un segment travel : trouver la fin
+        seg_start = i - 1
+        j = i
+        while j < len(path) - 1:
+            next_edge = graph[path[j]][path[j + 1]]
+            if (next_edge.get("edge_type") != "travel" or
+                    graph.nodes[path[j + 1]].get("route_id") != route_id):
+                break
+            j += 1
+        seg_end = j   # dernier nœud du segment sur cette ligne
+
+        # Trouver le terminus en continuant depuis seg_end dans le même sens
+        terminus = _find_terminus(graph, path[seg_end], path[seg_end - 1], route_id)
+        # Appliquer ce terminus à toutes les étapes du segment
+        for k in range(seg_start + 1, seg_end + 1):
+            segment_terminus[k] = terminus
+
+        i = seg_end + 1
+
     steps = []
     for i, node_id in enumerate(path):
         data = graph.nodes[node_id]
@@ -718,37 +808,23 @@ def format_path(graph: nx.Graph, path: list[str]) -> list[dict]:
             "weight":       None,
             "destination":  None,
             "direction_id": None,
+            "wheelchair_boarding": data.get("wheelchair_boarding", 0),
         }
         if i > 0:
             edge = graph[path[i - 1]][node_id]
-            step["edge_type"]    = edge.get("edge_type")
-            step["weight"]       = edge.get("weight", 0)
-            prev = path[i - 1]
-
-            # Lire le direction_id oriente prev->node_id en priorite.
-            # Si absent (ordre canonique inverse), essayer la cle directe.
-            oriented_dir = edge.get(f"direction_id_{prev}_{node_id}")
-            if oriented_dir is None:
-                oriented_dir = edge.get("direction_id")
-            step["direction_id"] = oriented_dir
-
-            # Lire la destination via destination_dir{direction_id} (independant
-            # de l ordre des noeuds) plutot que destination_{u}_{v} qui peut
-            # ne pas matcher si u > v alphabetiquement (sens inverse).
-            if oriented_dir is not None:
-                dest = edge.get(f"destination_dir{int(oriented_dir)}")
-            else:
-                dest = None
-            if dest is None:
-                dest = edge.get(f"destination_{prev}_{node_id}")
-            if dest is None:
-                dest = edge.get("destination")
-            step["destination"] = dest
+            step["edge_type"]   = edge.get("edge_type")
+            step["weight"]      = edge.get("weight", 0)
+            # DiGraph : l'arc path[i-1]→node_id porte directement le bon direction_id
+            step["direction_id"] = edge.get("direction_id")
+            # Destination calculée par _find_terminus (fiable)
+            # ou None si arête non-travel (transfer)
+            step["destination"] = segment_terminus.get(i)
         steps.append(step)
     return steps
 
 
-def display_itinerary(graph: nx.Graph, path: list[str], duration: int):
+
+def display_itinerary(graph: nx.DiGraph, path: list[str], duration: int):
     """
     Affiche un itinéraire complet à partir d'un chemin de node_ids.
     Utilise exclusivement les informations stockées dans le graphe.
@@ -815,12 +891,12 @@ def display_itinerary(graph: nx.Graph, path: list[str], duration: int):
 # Utilitaires graphe (sans reconstruction topologique)
 # ---------------------------------------------------------------------------
 
-def get_route_short_name(graph: nx.Graph, route_id: str) -> str:
+def get_route_short_name(graph: nx.DiGraph, route_id: str) -> str:
     """Raccourci pour lire le nom court d'une ligne depuis les métadonnées du graphe."""
     return graph.graph.get("route_names", {}).get(route_id, route_id)
 
 
-def find_line_intersections(graph: nx.Graph) -> dict:
+def find_line_intersections(graph: nx.DiGraph) -> dict:
     """
     Retourne, pour chaque paire de lignes, la liste des stations physiques
     communes (correspondances possibles).
@@ -846,7 +922,7 @@ def find_line_intersections(graph: nx.Graph) -> dict:
 
     return dict(intersections)
 
-def find_nodes_by_station_name(graph: nx.Graph, name: str) -> list[str]:
+def find_nodes_by_station_name(graph: nx.DiGraph, name: str) -> list[str]:
     """Retourne tous les node_ids dont le nom de station correspond (insensible à la casse)."""
     name_lower = name.lower()
     return [
@@ -859,7 +935,7 @@ def find_nodes_by_station_name(graph: nx.Graph, name: str) -> list[str]:
 def find_nearest_station_nodes(
     lat: float,
     lon: float,
-    graph: nx.Graph,
+    graph: nx.DiGraph,
     n: int = 5,
     radius_km: float = 1.5,
 ) -> list[tuple[str, float]]:

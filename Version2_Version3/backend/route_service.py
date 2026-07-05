@@ -98,6 +98,7 @@ def _legs_from_journey(journey: SimulatedJourney) -> list[SimulatedLegOut]:
                         destination=d.get("destination", ""),
                         expected=d.get("expected", ""),
                         aimed=d.get("aimed", ""),
+                        source=d.get("source", "STATIC"),
                     )
                     for d in leg.realtime_departures
                 ],
@@ -193,7 +194,6 @@ def make_gtfs_fallback(graph_data: dict, current_time: datetime):
 
     return gtfs_fallback
 
-
 def build_route_options_response(
     graph,
     source: str,
@@ -252,7 +252,7 @@ def build_route_options_response(
                 realtime_source=realtime_source,
             )
         )
-
+    
     # Sort options by best travel time (duration_realtime)
     route_options.sort(key=lambda x: x.duration_realtime)
 
@@ -295,6 +295,7 @@ def build_route_response(
     if graph_data:
         fallback = make_gtfs_fallback(graph_data, departure_time)
         simulator = JourneySimulator(graph, graph_data, gtfs_fallback=fallback)
+
         journey = simulator.simulate(
             path,
             departure_time,
@@ -367,3 +368,4 @@ def refresh_route(
         graph_data=graph_data,
         departure_time=departure_time or datetime.now(timezone.utc),
     )
+    

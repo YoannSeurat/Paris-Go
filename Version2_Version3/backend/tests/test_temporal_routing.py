@@ -11,8 +11,8 @@ from route_service import build_route_response
 from temporal_routing import METRO_CO2E_G_PER_PASSENGER_KM, compute_route_distance_km, get_active_service_ids, temporal_shortest_path_by_name
 
 
-def _build_minimal_graph() -> nx.Graph:
-    graph = nx.Graph()
+def _build_minimal_graph() -> nx.DiGraph:
+    graph = nx.DiGraph()
     graph.add_node(
         "stop_a::route_1",
         station_name="A",
@@ -33,6 +33,7 @@ def _build_minimal_graph() -> nx.Graph:
         lat=48.001,
         lon=2.001,
     )
+    # DiGraph : arc A→B direction 0
     graph.add_edge(
         "stop_a::route_1",
         "stop_b::route_1",
@@ -43,6 +44,18 @@ def _build_minimal_graph() -> nx.Graph:
         line_name="1",
         destination="B",
         direction_id=0,
+    )
+    # DiGraph : arc B→A direction 1
+    graph.add_edge(
+        "stop_b::route_1",
+        "stop_a::route_1",
+        weight=600,
+        base_weight=600,
+        edge_type="travel",
+        route_id="route_1",
+        line_name="1",
+        destination="A",
+        direction_id=1,
     )
     return graph
 
@@ -134,7 +147,7 @@ def test_build_route_response_uses_temporal_path():
         departure_time=datetime(2026, 6, 25, 10, 30, tzinfo=timezone.utc),
     )
 
-    assert response.duration_realtime == 900
+    assert response.duration_realtime == 600
     assert response.duration_static == 600
     assert [step.station_name for step in response.path] == ["A", "B"]
     assert response.distance_km > 0

@@ -7,8 +7,25 @@ from config import API_KEY, PRIM_STOP_MONITORING_URL
 
 
 def _to_stif_ref(stop_id: str) -> str:
-    if stop_id.startswith("STIF:StopPoint:Q:"):
+    """Convertit un stop_id GTFS/IDFM en MonitoringRef PRIM.
+
+    Formats GTFS rencontrés :
+      - "IDFM:463079"                    → StopPoint (quai métro)
+      - "IDFM:monomodalStopPlace:53783"  → StopArea  (station RER/train)
+
+    L'API PRIM accepte :
+      - STIF:StopPoint:Q:<id>:   pour un quai
+      - STIF:StopArea:SP:<id>:   pour une zone de correspondance
+    """
+    if stop_id.startswith("STIF:"):
         return stop_id
+
+    # Cas RER / train : "IDFM:monomodalStopPlace:<numérique>"
+    if "monomodalStopPlace:" in stop_id:
+        numeric_id = stop_id.split("monomodalStopPlace:")[-1].strip(":")
+        return f"STIF:StopArea:SP:{numeric_id}:"
+
+    # Cas métro standard : "IDFM:<numérique>"
     numeric_id = stop_id.replace("IDFM:", "").strip(":")
     return f"STIF:StopPoint:Q:{numeric_id}:"
 

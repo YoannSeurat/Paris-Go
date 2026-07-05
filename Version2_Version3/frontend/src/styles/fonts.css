@@ -1,1 +1,15 @@
-@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap");
+@font-face {
+  font-family: "Parisine STD";
+  src: url("/fonts/Parisine/Parisine Regular/Parisine Regular.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Parisine STD";
+  src: url("/fonts/Parisine/Parisine Bold/Parisine Bold.otf") format("opentype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
