@@ -391,6 +391,91 @@ def _add_transfer_edges_for_station(graph: nx.DiGraph, node_list: list[str], tra
 
 
 # ---------------------------------------------------------------------------
+# Désambiguïsation des stations homonymes distantes
+# ---------------------------------------------------------------------------
+
+def _disambiguate_duplicate_station_names(graph: nx.DiGraph):
+    """
+    Désambiguïse les stations qui ont le même nom de station mais qui sont
+    géographiquement distantes (> 1000m) en ajoutant leur ligne en suffixe.
+    Ex: 'Malesherbes (Ligne 3)' vs 'Malesherbes (RER D)'
+    """
+    from temporal_routing import haversine_distance
+
+    # 1. Grouper les nœuds par (physical_station, original station_name)
+    phys_stations = defaultdict(list)
+    for node_id, data in graph.nodes(data=True):
+        phys_id = data.get("physical_station")
+        name = data.get("station_name")
+        lat = data.get("lat")
+        lon = data.get("lon")
+        line = data.get("line_name")
+
+        key = (phys_id, name)
+        phys_stations[key].append((node_id, line, lat, lon))
+
+    # 2. Grouper les stations physiques par nom (insensible à la casse)
+    name_groups = defaultdict(list)
+    for (phys_id, name), node_infos in phys_stations.items():
+        name_groups[name.lower()].append((phys_id, name, node_infos))
+
+    # 3. Traiter les doublons potentiels
+    for name_lower, phys_list in name_groups.items():
+        if len(phys_list) < 2:
+            continue
+
+        # Récupérer les coordonnées moyennes de chaque station physique
+        phys_coords = []
+        for phys_id, name, node_infos in phys_list:
+            lats = [info[2] for info in node_infos if info[2] is not None and abs(info[2]) > 0.001]
+            lons = [info[3] for info in node_infos if info[3] is not None and abs(info[3]) > 0.001]
+            avg_lat = sum(lats) / len(lats) if lats else None
+            avg_lon = sum(lons) / len(lons) if lons else None
+            phys_coords.append((phys_id, name, node_infos, avg_lat, avg_lon))
+
+        # Regrouper en hubs géographiques (les stations à moins de 1000m font partie du même hub)
+        hubs = []
+        for item in phys_coords:
+            phys_id, name, node_infos, lat, lon = item
+            added = False
+            if lat is not None and lon is not None:
+                for hub in hubs:
+                    ref_lat, ref_lon = hub[0][3], hub[0][4]
+                    if ref_lat is not None and ref_lon is not None:
+                        dist = haversine_distance(lat, lon, ref_lat, ref_lon)
+                        if dist <= 1000:
+                            hub.append(item)
+                            added = True
+                            break
+            if not added:
+                hubs.append([item])
+
+        # S'il y a plus d'un hub géographique avec ce nom, on renomme pour désambiguïser
+        if len(hubs) > 1:
+            for hub in hubs:
+                lines = set()
+                for phys_id, name, node_infos, lat, lon in hub:
+                    for node_id, line, _, _ in node_infos:
+                        lines.add(line)
+
+                # Formatage du suffixe (ex: "Ligne 3" ou "RER D")
+                sorted_lines = sorted(list(lines), key=lambda x: (len(x), x))
+                formatted_lines = []
+                for l in sorted_lines:
+                    if l in {"A", "B", "C", "D", "E"}:
+                        formatted_lines.append(f"RER {l}")
+                    else:
+                        formatted_lines.append(f"Ligne {l}")
+                suffix = ", ".join(formatted_lines)
+
+                # Mettre à jour le station_name de tous les nœuds de ce hub
+                for phys_id, name, node_infos, lat, lon in hub:
+                    new_name = f"{name} ({suffix})"
+                    for node_id, _, _, _ in node_infos:
+                        graph.nodes[node_id]["station_name"] = new_name
+
+
+# ---------------------------------------------------------------------------
 # Orchestration : construction complète
 # ---------------------------------------------------------------------------
 
@@ -446,6 +531,7 @@ def build_networkx_graph(
 
     # Nœuds
     build_nodes(graph, stops_df, stop_to_routes, route_short_names)
+    _disambiguate_duplicate_station_names(graph)
     print(f"[GRAPH] {graph.number_of_nodes()} nœuds créés")
 
     # Arêtes de trajet
