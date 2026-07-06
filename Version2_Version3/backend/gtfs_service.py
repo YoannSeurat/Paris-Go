@@ -201,6 +201,18 @@ def clean_gtfs_data(dataframes: dict) -> dict:
     return cleaned
 
 
+def _cache_needs_cleaning(dataframes: dict) -> bool:
+    if "routes" not in dataframes:
+        return False
+    routes_df = dataframes["routes"]
+    # Vérifie s'il y a des route_type en dehors de ACCEPTED_ROUTE_TYPES
+    bad_types = ~routes_df["route_type"].isin(ACCEPTED_ROUTE_TYPES)
+    # Ou s'il y a des trains (2, 12) qui ne sont pas des RER A-E
+    is_train = routes_df["route_type"].isin({2, 12})
+    bad_rer = is_train & ~routes_df["route_short_name"].isin(RER_SHORT_NAMES)
+    return bool(bad_types.any() or bad_rer.any())
+
+
 def fetch_static_gtfs() -> tuple[dict | None, str | None]:
     ensure_cache_dir()
     remote_last_modified = get_remote_last_modified()
@@ -208,7 +220,7 @@ def fetch_static_gtfs() -> tuple[dict | None, str | None]:
     if cache_is_valid(remote_last_modified):
         dataframes = load_from_cache()
         # Si le cache contient d'autres modes de transport, on le nettoie et le sauvegarde
-        if "routes" in dataframes and (dataframes["routes"]["route_type"] != 1).any():
+        if _cache_needs_cleaning(dataframes):
             print(" Cache détecté comme non filtré. Nettoyage initial du cache...")
             dataframes = clean_gtfs_data(dataframes)
             save_to_cache(dataframes)
@@ -220,7 +232,7 @@ def fetch_static_gtfs() -> tuple[dict | None, str | None]:
         if meta:
             print(CACHE_FALLBACK_MESSAGE)
             dataframes = load_from_cache()
-            if "routes" in dataframes and (dataframes["routes"]["route_type"] != 1).any():
+            if _cache_needs_cleaning(dataframes):
                 print(" Cache détecté comme non filtré. Nettoyage initial du cache...")
                 dataframes = clean_gtfs_data(dataframes)
                 save_to_cache(dataframes)

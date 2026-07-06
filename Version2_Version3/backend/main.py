@@ -8,6 +8,9 @@ Modifications par rapport à la version précédente :
   - /api/realtime/status: nouveau — état du cache PRIM (hits, misses, source)
 """
 
+import time
+START_TIME = time.perf_counter()
+
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Annotated
@@ -60,9 +63,14 @@ async def lifespan(app: FastAPI):
 
     # Pré-construire l'index horaire en arrière-plan pour que le premier
     # appel de trajet soit instantané (sans bloquer le démarrage du serveur).
+    def run_warmup_and_time():
+        warmup_schedule_index(graph_data)
+        elapsed = time.perf_counter() - START_TIME
+        print(f"[STARTUP] Backend entièrement chargé en {elapsed:.2f}s")
+
     loop = asyncio.get_event_loop()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    loop.run_in_executor(executor, warmup_schedule_index, graph_data)
+    loop.run_in_executor(executor, run_warmup_and_time)
 
     yield
 
