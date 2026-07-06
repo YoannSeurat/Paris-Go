@@ -231,6 +231,7 @@ def extract_directed_edge_info(
     # Paires adjacentes orientées
     df["next_stop_id"]  = df.groupby("trip_id")["stop_id"].shift(-1)
     df["next_arr_sec"]  = df.groupby("trip_id")["arr_sec"].shift(-1)
+    df["next_dep_sec"]  = df.groupby("trip_id")["dep_sec"].shift(-1)
     df["next_trip_id"]  = df["trip_id"].shift(-1)
 
     mask = (
@@ -239,7 +240,12 @@ def extract_directed_edge_info(
         df["next_stop_id"].notna()
     )
     edges = df[mask].copy()
-    edges["travel_time"] = (edges["next_arr_sec"] - edges["dep_sec"]).astype(int)
+    # dep[v] - dep[u] : inclut le roulement ET le temps d'arrêt à la station v.
+    # Dans le GTFS IDFM, arrival_time < departure_time pour chaque arrêt
+    # (le train arrive, marque l'arrêt, repart) — arr[v] - dep[u] omettait
+    # ce temps d'arrêt, causant un écart de ~25s par station vs Google Maps.
+    # Sur les GTFS où arr == dep (cas rare), les deux formules sont équivalentes.
+    edges["travel_time"] = (edges["next_dep_sec"] - edges["dep_sec"]).astype(int)
     edges["u"] = edges["stop_id"].astype(str)
     edges["v"] = edges["next_stop_id"].astype(str)
 
