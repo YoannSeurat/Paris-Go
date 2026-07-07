@@ -8,7 +8,7 @@
 
 ---
 
-### <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Lancement de Versions 2 & 3 (Version Finale)
+### <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Lancement de la Version finale (Version 2 & 3)
 
 #### 1. Backend
 ```powershell
@@ -62,9 +62,9 @@ Face aux solutions existantes sur le marché, Paris'Go propose une combinaison u
 | :--- | :---: | :---: | :---: | :---: |
 | **Calcul d'itinéraire le plus court** | ✅ | ✅ | ✅ | ✅ |
 | **Annonce des stations fermées** | ❌ | ✅ | ✅ | ✅ |
-| **Calcul de l'empreinte carbone** | ❌ | ❌ | ❌ | ✅ |
 | **Information retards en temps réel** | ❌ | ❌ | ✅ | ✅ |
 | **Visualisation interactive du réseau** | ❌ | ❌ | ✅ | ✅ |
+| **Calcul de l'empreinte carbone** | ❌ | ❌ | ❌ | ✅ |
 
 ---
 
