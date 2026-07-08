@@ -8,7 +8,7 @@
 
 ---
 
-### <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Lancement de Versions 2 & 3 (Version Finale)
+### <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Lancement de la Version finale (Version 2 & 3)
 
 #### 1. Backend
 ```powershell
@@ -43,7 +43,7 @@ L'application finale s'exécute sur : `http://localhost:5173`.
 
 ---
 
-## Présentation du Projet
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Présentation du Projet
 
 
 **Paris'Go** est une application web d'optimisation de la mobilité urbaine. L'objectif principal est de concevoir une solution interactive permettant aux usagers du métro parisien d'optimiser leurs trajets au quotidien en réduisant leur temps de déplacement et leur empreinte carbone, tout en s'adaptant aux perturbations en temps réel.
@@ -54,7 +54,7 @@ L'application cible deux profils d'utilisateurs distincts :
 
 ---
 
-## Valeur Ajoutée du Projet
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Valeur Ajoutée du Projet
 
 Face aux solutions existantes sur le marché, Paris'Go propose une combinaison unique de fonctionnalités clés :
 
@@ -62,13 +62,13 @@ Face aux solutions existantes sur le marché, Paris'Go propose une combinaison u
 | :--- | :---: | :---: | :---: | :---: |
 | **Calcul d'itinéraire le plus court** | ✅ | ✅ | ✅ | ✅ |
 | **Annonce des stations fermées** | ❌ | ✅ | ✅ | ✅ |
-| **Calcul de l'empreinte carbone** | ❌ | ❌ | ❌ | ✅ |
 | **Information retards en temps réel** | ❌ | ❌ | ✅ | ✅ |
 | **Visualisation interactive du réseau** | ❌ | ❌ | ✅ | ✅ |
+| **Calcul de l'empreinte carbone** | ❌ | ❌ | ❌ | ✅ |
 
 ---
 
-## Architecture Technique & Évolutions du Graphe
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Architecture Technique & Évolutions du Graphe
 
 Le projet a été développé de manière incrémentale en trois versions de complexité croissante, réparties dans deux répertoires principaux :
 
@@ -119,7 +119,7 @@ Paris-Go
 
 ---
 
-## Bibliographie & Sources
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Bibliographie & Sources
 Données GTFS et API Temps Réel : 
 * [Plateforme d'Île-de-France Mobilités](https://data.iledefrance-mobilites.fr/) 
 * [Plateforme des mobilités de l'API PRIM](https://prim.iledefrance-mobilites.fr/fr) 
