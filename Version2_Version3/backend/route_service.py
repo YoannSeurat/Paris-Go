@@ -37,8 +37,8 @@ from schemas import (
     SimulatedLegOut,
 )
 from temporal_routing import (
-    METRO_CO2E_G_PER_PASSENGER_KM,
     compute_route_distance_km,
+    compute_route_co2e_g,
 )
 
 
@@ -49,7 +49,7 @@ from temporal_routing import (
 def _compute_impact(graph, path: list[str]) -> tuple[float, float]:
     """Distance en km et CO2e en grammes."""
     distance_km = compute_route_distance_km(graph, path)
-    co2e_g = round(distance_km * METRO_CO2E_G_PER_PASSENGER_KM, 1)
+    co2e_g = compute_route_co2e_g(graph, path)
     return distance_km, co2e_g
 
 

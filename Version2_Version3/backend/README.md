@@ -24,7 +24,7 @@ Le backend est structuré de manière modulaire :
 - Paramètre `departure_time` accepté sur `/api/route`
 - Routage temporel réel basé sur les horaires GTFS, les `service_id` actifs et le prochain départ disponible
 - Calcul des correspondances à pied à partir des coordonnées géographiques avec une vitesse moyenne de 4 km/h
-- Calcul de l'empreinte carbone des trajets avec la valeur IDFM métro de `3.8 gCO2e / voyageur-km`
+- Calcul de l'empreinte carbone des trajets en différenciant métro (`3.8 gCO2e / voyageur-km`) et RER (`5.5 gCO2e / voyageur-km`)
 - Tests unitaires ciblés sur le moteur temporel
 
 ### Ce qui a été validé

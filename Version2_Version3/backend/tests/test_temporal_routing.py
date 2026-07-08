@@ -209,3 +209,37 @@ def test_real_transfer_time_applied():
 
     # Test estimate_transfer_time
     assert estimate_transfer_time(graph, node_a, node_c) == 180
+
+
+def test_compute_route_co2e_g():
+    from temporal_routing import compute_route_co2e_g, RER_CO2E_G_PER_PASSENGER_KM, METRO_CO2E_G_PER_PASSENGER_KM
+    import networkx as nx
+
+    graph = nx.DiGraph()
+
+    # Latitudes/longitudes: 48.8566, 2.3522 (Paris Center)
+    # A to B: Metro Line 1, distance = ~1km
+    # B to C: Transfer, distance = 0km
+    # C to D: RER Line A, distance = ~2km
+
+    graph.add_node("A", lat=48.8566, lon=2.3522, line_name="1")
+    graph.add_node("B", lat=48.8656, lon=2.3522, line_name="1")
+    graph.add_node("C", lat=48.8656, lon=2.3522, line_name="A")
+    graph.add_node("D", lat=48.8836, lon=2.3522, line_name="A")
+
+    graph.add_edge("A", "B", edge_type="travel", line_name="1")
+    graph.add_edge("B", "C", edge_type="transfer")
+    graph.add_edge("C", "D", edge_type="travel", line_name="A")
+
+    from temporal_routing import haversine_distance
+    dist_ab_km = haversine_distance(48.8566, 2.3522, 48.8656, 2.3522) / 1000.0
+    dist_cd_km = haversine_distance(48.8656, 2.3522, 48.8836, 2.3522) / 1000.0
+
+    expected_co2e = dist_ab_km * METRO_CO2E_G_PER_PASSENGER_KM + dist_cd_km * RER_CO2E_G_PER_PASSENGER_KM
+    expected_co2e = round(expected_co2e, 1)
+
+    path = ["A", "B", "C", "D"]
+    calculated_co2e = compute_route_co2e_g(graph, path)
+
+    assert calculated_co2e == expected_co2e
+

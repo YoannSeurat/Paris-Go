@@ -168,8 +168,13 @@ def get_traffic_reports(graph_data: Dict[str, Any]) -> List[Dict[str, Any]]:
         if all_disruptions:
             disruptions = all_disruptions
             filtered_reports = []
+            seen_ids = set()
 
             for disruption in disruptions:
+                disruption_id = disruption.get("id", "")
+                if not disruption_id or disruption_id in seen_ids:
+                    continue
+
                 # Filtrer par statut (ignorer les perturbations passées)
                 status = disruption.get("status", "active")
                 if status == "past":
@@ -219,6 +224,7 @@ def get_traffic_reports(graph_data: Dict[str, Any]) -> List[Dict[str, Any]]:
 
                 # Si au moins un objet impacté appartient au métro, on garde la perturbation
                 if metro_impacted_objects:
+                    seen_ids.add(disruption_id)
                     title, detail = extract_messages(disruption)
                     severity = disruption.get("severity", {})
 

@@ -1577,25 +1577,39 @@ function MapStationSearch({ stations, onSelect }: { stations: Station[]; onSelec
     return () => document.removeEventListener("mousedown", handler);
   }, []);
 
+  const isMobile = useIsMobile();
+  const isMobileFullscreen = isMobile && open;
+
   return (
-    <div ref={ref} className="absolute top-20 md:top-4 left-1/2 -translate-x-1/2 w-[90vw] md:w-96 z-[1000] pointer-events-auto">
-      <div className="flex items-center gap-2 bg-white/95 dark:bg-[#12151e]/95 shadow-lg border border-slate-200/80 dark:border-white/10 rounded-xl px-3 py-2.5 backdrop-blur-md">
-        <Search className="w-4 h-4 text-slate-500 shrink-0" />
-        <input
-          value={query}
-          onChange={e => { setQuery(e.target.value); setOpen(true); }}
-          onFocus={() => setOpen(true)}
-          placeholder="Rechercher une station sur la carte..."
-          className="bg-transparent outline-none text-xs md:text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full"
-        />
-        {query && (
-          <button onClick={() => { setQuery(""); setOpen(false); }} className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300">
-            <X className="w-3.5 h-3.5" />
+    <div ref={ref} className={isMobileFullscreen ? "fixed inset-0 z-[2500] bg-white dark:bg-[#12151e] flex flex-col p-4" : "absolute top-20 md:top-4 left-1/2 -translate-x-1/2 w-[90vw] md:w-96 z-[1000] pointer-events-auto"}>
+      <div className={isMobileFullscreen ? "flex items-center gap-2 w-full shrink-0" : ""}>
+        {isMobileFullscreen && (
+          <button
+            onClick={() => setOpen(false)}
+            className="p-2 -ml-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white transition-colors"
+            type="button"
+          >
+            <ChevronLeft className="w-6 h-6" />
           </button>
         )}
+        <div className="flex items-center gap-2 bg-white/95 dark:bg-[#12151e]/95 shadow-lg border border-slate-200/80 dark:border-white/10 rounded-xl px-4 py-[18px] md:px-3 md:py-2.5 backdrop-blur-md w-full">
+          <Search className="w-4 h-4 text-slate-500 shrink-0" />
+          <input
+            value={query}
+            onChange={e => { setQuery(e.target.value); setOpen(true); }}
+            onFocus={() => setOpen(true)}
+            placeholder="Rechercher une station sur la carte..."
+            className="bg-transparent outline-none text-base md:text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full"
+          />
+          {query && (
+            <button onClick={() => { setQuery(""); setOpen(false); }} className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 shrink-0">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
       {open && matches.length > 0 && (
-        <div className="absolute top-full left-0 right-0 mt-1 bg-white/95 dark:bg-[#12151e]/95 border border-slate-200/80 dark:border-white/10 rounded-xl shadow-xl max-h-60 overflow-y-auto z-[1001] divide-y divide-slate-100 dark:divide-white/5 backdrop-blur-md">
+        <div className={isMobileFullscreen ? "flex-1 overflow-y-auto bg-transparent border-0 rounded-none shadow-none mt-3 pb-6 divide-y divide-slate-100 dark:divide-white/5" : "absolute top-full left-0 right-0 mt-1 bg-white/95 dark:bg-[#12151e]/95 border border-slate-200/80 dark:border-white/10 rounded-xl shadow-xl max-h-60 overflow-y-auto z-[1001] divide-y divide-slate-100 dark:divide-white/5 backdrop-blur-md"}>
           {matches.map(s => (
             <button
               key={s.id}
@@ -1741,40 +1755,54 @@ function SmartInput({ value, onChange, placeholder, stations, icon }: {
 
   const clear = () => { setQuery(""); onChange(""); setOpen(false); setAddressMatches([]); };
 
+  const isMobile = useIsMobile();
+  const isMobileFullscreen = isMobile && open;
+
   return (
-    <div ref={ref} className="relative">
-      <div className="flex items-center gap-2 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2.5 focus-within:border-blue-500/50 transition-colors">
-        <span className="shrink-0">{icon}</span>
-        <input
-          value={query}
-          onChange={e => { setQuery(e.target.value); onChange(e.target.value); setOpen(true); }}
-          onFocus={() => setOpen(true)}
-          placeholder={placeholder}
-          className="bg-transparent outline-none text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full"
-        />
-        <button
-          onClick={geolocalize}
-          type="button"
-          title="Utiliser ma position actuelle"
-          className="text-slate-500 hover:text-blue-500 transition-colors shrink-0 p-0.5 rounded hover:bg-slate-100 dark:hover:bg-white/5 mr-1"
-        >
-          {geolocating ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Navigation2 className="w-3.5 h-3.5 rotate-45" />
-          )}
-        </button>
-        {loadingSuggestions ? (
-          <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin shrink-0" />
-        ) : query ? (
-          <button onClick={clear} className="text-slate-500 hover:text-slate-300 transition-colors shrink-0">
-            <X className="w-3.5 h-3.5" />
+    <div ref={ref} className={isMobileFullscreen ? "fixed inset-0 z-[2500] bg-white dark:bg-[#12151e] flex flex-col p-4" : "relative"}>
+      <div className={isMobileFullscreen ? "flex items-center gap-2 w-full shrink-0" : ""}>
+        {isMobileFullscreen && (
+          <button
+            onClick={() => setOpen(false)}
+            className="p-2 -ml-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white transition-colors"
+            type="button"
+          >
+            <ChevronLeft className="w-6 h-6" />
           </button>
-        ) : null}
+        )}
+        <div className="flex items-center gap-2 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-xl md:rounded-lg px-4 py-[18px] md:px-3 md:py-2.5 focus-within:border-blue-500/50 transition-colors w-full">
+          <span className="shrink-0">{icon}</span>
+          <input
+            value={query}
+            onChange={e => { setQuery(e.target.value); onChange(e.target.value); setOpen(true); }}
+            onFocus={() => setOpen(true)}
+            placeholder={placeholder}
+            className="bg-transparent outline-none text-base md:text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full py-0.5"
+          />
+          <button
+            onClick={geolocalize}
+            type="button"
+            title="Utiliser ma position actuelle"
+            className="text-slate-500 hover:text-blue-500 transition-colors shrink-0 p-0.5 rounded hover:bg-slate-100 dark:hover:bg-white/5 mr-1"
+          >
+            {geolocating ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Navigation2 className="w-3.5 h-3.5 rotate-45" />
+            )}
+          </button>
+          {loadingSuggestions ? (
+            <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin shrink-0" />
+          ) : query ? (
+            <button onClick={clear} className="text-slate-500 hover:text-slate-300 transition-colors shrink-0">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {open && (stationMatches.length > 0 || addressMatches.length > 0) && (
-        <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden max-h-80 overflow-y-auto">
+        <div className={isMobileFullscreen ? "flex-1 overflow-y-auto bg-transparent border-0 rounded-none shadow-none mt-3 pb-6" : "absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden max-h-80 overflow-y-auto"}>
           {/* Section Stations */}
           {stationMatches.length > 0 && (
             <div>
@@ -2523,7 +2551,7 @@ export default function App() {
     const onPointerMove = (moveEvent: PointerEvent) => {
       hasDraggedRef.current = true;
       const height = window.innerHeight - moveEvent.clientY;
-      const minHeight = 64; // 4rem peek height
+      const minHeight = 96; // 6rem peek height
       const maxHeight = window.innerHeight * 0.85;
       const clampedHeight = Math.max(minHeight, Math.min(maxHeight, height));
       setCustomHeight(clampedHeight);
@@ -2895,7 +2923,7 @@ export default function App() {
           "fixed bottom-0 left-0 right-0 z-[2000]",
           "rounded-t-2xl border-t shadow-2xl",
           customHeight !== null ? "transition-none translate-y-0" : "transition-transform duration-300 ease-in-out",
-          customHeight !== null ? "" : (isPanelOpen ? "translate-y-0" : "translate-y-[calc(100%-4rem)]"),
+          customHeight !== null ? "" : (isPanelOpen ? "translate-y-0" : "translate-y-[calc(100%-6rem)]"),
           "max-h-[85vh]",
           // tablet: static sidebar, narrower
           "md:relative md:translate-y-0 md:max-h-full",
@@ -3148,7 +3176,7 @@ export default function App() {
         {/* Pill de résumé flottante */}
 
         {routeDetail && (
-          <div className="absolute bottom-[4.5rem] md:bottom-6 left-1/2 -translate-x-1/2 z-[1000] pointer-events-none w-full flex justify-center px-4">
+          <div className="absolute bottom-[7.5rem] md:bottom-6 left-1/2 -translate-x-1/2 z-[1000] pointer-events-none w-full flex justify-center px-4">
             <div className="flex items-center justify-center gap-2.5 md:gap-3 px-4 py-2.5 rounded-full shadow-2xl text-xs md:text-sm font-medium text-slate-900 dark:text-white border border-slate-200 dark:border-white/10 max-w-[90vw] md:max-w-none"
               style={{ background: isDarkMode ? "rgba(18,21,30,0.92)" : "rgba(255,255,255,0.92)", backdropFilter: "blur(8px)" }}>
               <span className="font-mono whitespace-nowrap shrink-0 flex flex-row items-center">{routeDetail.departure_time} <ChevronRight className="w-3 h-3 mx-2" /> {routeDetail.arrival_time}</span>

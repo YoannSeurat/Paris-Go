@@ -35,22 +35,10 @@ def build_metro_graph() -> tuple:
         lines_in_graph.add(data.get("line_name", "?"))
     lines_sorted = sorted(lines_in_graph, key=lambda x: (len(x), x))
     print(f"\n[TRANSIT] {len(lines_in_graph)} lignes dans le graphe :")
-    for line in lines_sorted:
-        print(f"  Ligne {line}")
+    print("  Ligne ", end="")
+    for line in lines_sorted[:-1]:
+        print(line, end=", ")
+    print(lines_sorted[-1])
 
-    # 3. Stations par ligne — voir si les RER ont leurs stations
-    from collections import defaultdict
-    stations_by_line = defaultdict(set)
-    for _, data in metro_graph.nodes(data=True):
-        stations_by_line[data.get("line_name", "?")].add(data.get("station_name", "?"))
 
-    print(f"\n[TRANSIT] Stations par ligne :")
-    for line in lines_sorted:
-        stations = sorted(stations_by_line[line])
-        print(f"  Ligne {line} ({len(stations)} stations) : {', '.join(stations[:5])}{'...' if len(stations) > 5 else ''}")
-
-    # 4. Vérifier spécifiquement les RER
-    for rer in ["A", "B", "C", "D", "E"]:
-        count = len(stations_by_line.get(rer, set()))
-        print(f"[TRANSIT] RER {rer} : {count} stations")
     return metro_graph, gtfs_last_modified, graph_data

@@ -22,6 +22,7 @@ from graph_builder import find_nodes_by_station_name
 PEDESTRIAN_SPEED_KMH = 4.0  # km/h
 PEDESTRIAN_SPEED_MS = PEDESTRIAN_SPEED_KMH / 3.6  # m/s
 METRO_CO2E_G_PER_PASSENGER_KM = 3.8
+RER_CO2E_G_PER_PASSENGER_KM = 5.5
 
 
 class JourneyLeg(NamedTuple):
@@ -103,6 +104,47 @@ def compute_route_distance_km(graph: nx.Graph, path: list[str]) -> float:
         total_distance_m += haversine_distance(float(current_lat), float(current_lon), float(next_lat), float(next_lon))
 
     return round(total_distance_m / 1000.0, 3)
+
+
+def compute_route_co2e_g(graph: nx.Graph, path: list[str]) -> float:
+    """
+    Calcule les émissions de CO2e totales en grammes pour les segments de transport ferré,
+    en différenciant les émissions Métro (3.8g) et RER (5.5g) par km par voyageur.
+    """
+    from config import RER_SHORT_NAMES
+    total_co2e_g = 0.0
+
+    for current_node_id, next_node_id in zip(path[:-1], path[1:]):
+        edge_data = graph[current_node_id][next_node_id]
+        if edge_data.get("edge_type", "travel") != "travel":
+            continue
+
+        current_node = graph.nodes[current_node_id]
+        next_node = graph.nodes[next_node_id]
+        current_lat = current_node.get("lat")
+        current_lon = current_node.get("lon")
+        next_lat = next_node.get("lat")
+        next_lon = next_node.get("lon")
+
+        if None in (current_lat, current_lon, next_lat, next_lon):
+            continue
+
+        dist_m = haversine_distance(float(current_lat), float(current_lon), float(next_lat), float(next_lon))
+        dist_km = dist_m / 1000.0
+
+        # Identifier si c'est RER ou Métro
+        line_name = edge_data.get("line_name")
+        if not line_name:
+            line_name = current_node.get("line_name")
+
+        if line_name in RER_SHORT_NAMES:
+            rate = RER_CO2E_G_PER_PASSENGER_KM
+        else:
+            rate = METRO_CO2E_G_PER_PASSENGER_KM
+
+        total_co2e_g += dist_km * rate
+
+    return round(total_co2e_g, 1)
 
 
 def get_next_departures_for_segment(
