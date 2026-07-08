@@ -643,8 +643,7 @@ def shortest_path(
     source_id / target_id : node_ids "{stop_id}::{route_id}"
     Retourne (durée_secondes, chemin_node_ids).
     """
-    path     = nx.shortest_path(graph, source=source_id, target=target_id, weight="weight")
-    duration = nx.shortest_path_length(graph, source=source_id, target=target_id, weight="weight")
+    duration, path = nx.bidirectional_dijkstra(graph, source=source_id, target=target_id, weight="weight")
     return int(duration), path
 
 
