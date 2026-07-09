@@ -152,10 +152,19 @@ def list_stations() -> list[StationNodeOut]:
 def get_connectivity() -> ConnectivityResponse:
     graph = _ensure_graph()
     is_conn = nx.is_weakly_connected(graph) if graph.is_directed() else nx.is_connected(graph)
+    
+    # Calculer le nombre réel de lignes et de stations uniques
+    lines = {data.get("line_name") for _, data in graph.nodes(data=True) if data.get("line_name")}
+    stations = {data.get("physical_station") for _, data in graph.nodes(data=True) if data.get("physical_station")}
+    conn_comps = nx.number_weakly_connected_components(graph) if graph.is_directed() else nx.number_connected_components(graph)
+    
     return ConnectivityResponse(
         is_connected=is_conn,
         node_count=graph.number_of_nodes(),
         edge_count=graph.number_of_edges(),
+        line_count=len(lines),
+        station_count=len(stations),
+        connected_components=conn_comps,
     )
 
 

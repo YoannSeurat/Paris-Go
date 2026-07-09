@@ -158,9 +158,12 @@ class RouteOptionsResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class ConnectivityResponse(BaseModel):
-    is_connected: bool
-    node_count:   int
-    edge_count:   int
+    is_connected:         bool
+    node_count:           int
+    edge_count:           int
+    line_count:           int
+    station_count:        int
+    connected_components: int
 
 # ---------------------------------------------------------------------------
 # Trajet à pied

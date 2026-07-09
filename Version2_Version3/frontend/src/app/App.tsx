@@ -164,6 +164,7 @@ interface NetworkInfo {
   n_nodes: number;
   n_edges: number;
   n_lines: number;
+  n_stations: number;
   connected_components?: number;
 }
 
@@ -604,8 +605,9 @@ const api = {
     status: res.is_connected ? "ok" : "degraded",
     n_nodes: res.node_count ?? 0,
     n_edges: res.edge_count ?? 0,
-    n_lines: 16,
-    connected_components: res.is_connected ? 1 : 2,
+    n_lines: res.line_count ?? 16,
+    n_stations: res.station_count ?? 0,
+    connected_components: res.connected_components ?? (res.is_connected ? 1 : 2),
   }) as NetworkInfo),
   edges: () => apiFetch<BackendEdge[]>("/api/edges").then(data =>
     data.map(item => ({
@@ -1397,10 +1399,8 @@ function CustomMap({
 
     // Origin Pin
     const og = firstStep?.geometry?.length ? firstStep.geometry[0] : null;
-    const originCoords: L.LatLngTuple | null = firstOpt
-      ? [firstOpt.origin_lat, firstOpt.origin_lon]
-      : (og as L.LatLngTuple | null);
-    const originLabel = firstOpt?.origin_label || firstStep?.from_station || "";
+    const originCoords: L.LatLngTuple | null = (og as L.LatLngTuple | null);
+    const originLabel = firstStep?.from_station || firstOpt?.origin_label || "";
 
     if (originCoords) {
       const firstLine = (firstStep?.type === "transit") ? firstStep.line : undefined;
@@ -1423,10 +1423,8 @@ function CustomMap({
 
     // Destination Pin
     const dg = lastStep?.geometry?.length ? lastStep.geometry[lastStep.geometry.length - 1] : null;
-    const destCoords: L.LatLngTuple | null = firstOpt
-      ? [firstOpt.destination_lat, firstOpt.destination_lon]
-      : (dg as L.LatLngTuple | null);
-    const destLabel = firstOpt?.destination_label || lastStep?.to_station || "";
+    const destCoords: L.LatLngTuple | null = (dg as L.LatLngTuple | null);
+    const destLabel = lastStep?.to_station || firstOpt?.destination_label || "";
 
     if (destCoords) {
       const lastLine = (lastStep?.type === "transit") ? lastStep.line : undefined;
@@ -2121,7 +2119,7 @@ function NetworkPanel({ info, loading, onRefresh }: { info: NetworkInfo | null; 
         </div>
       ) : info ? (
         <div className="grid grid-cols-2 gap-2">
-          <StatCell value={Math.floor(info.n_nodes / 2).toLocaleString()} label="Stations" />
+          <StatCell value={info.n_stations.toLocaleString()} label="Stations" />
           <StatCell value={info.n_edges.toLocaleString()} label="Connexions" />
           <StatCell value={String(info.n_lines)} label="Lignes" />
           <div className="bg-slate-50 dark:bg-[#1e2433] rounded-lg p-3 border border-slate-200 dark:border-white/8">
@@ -2673,14 +2671,15 @@ export default function App() {
         return;
       }
 
-      const res = await api.addressRoute(from, to, departureTime || undefined);
+      const depTime = showDepTime ? (departureTime || undefined) : undefined;
+      const res = await api.addressRoute(from, to, depTime);
       setAddressResult(res);
     } catch (e) {
       setError("Aucun trajet trouvé. Vérifiez les stations ou adresses.");
     } finally {
       setLoading(false);
     }
-  }, [from, to, departureTime, backendOk]);
+  }, [from, to, departureTime, showDepTime, backendOk]);
 
   const selectOption = useCallback(async (idx: number) => {
     setSelectedIdx(idx);
@@ -2691,13 +2690,14 @@ export default function App() {
       if (!backendOk) {
         setError("Le serveur est hors ligne. Impossible de charger le détail du trajet.");
       } else {
-        setRouteDetail(await api.route(from, to, idx, departureTime || undefined, stations));
+        const depTime = showDepTime ? (departureTime || undefined) : undefined;
+        setRouteDetail(await api.route(from, to, idx, depTime, stations));
         if (isMobile) setIsPanelOpen(true);
       }
     } catch (e: any) {
       setError("Impossible de charger le détail du trajet : " + (e?.message || String(e)));
     }
-  }, [from, to, departureTime, backendOk, stations, isMobile]);
+  }, [from, to, departureTime, showDepTime, backendOk, stations, isMobile]);
 
   const selectAddressOption = useCallback((opt: AddressRouteOption) => {
     setSelectedAddressOption(opt);
@@ -2773,7 +2773,8 @@ export default function App() {
 
     const doRefresh = async () => {
       try {
-        const res = await api.addressRoute(from, to, departureTime || undefined);
+        const depTime = showDepTime ? (departureTime || undefined) : undefined;
+        const res = await api.addressRoute(from, to, depTime);
         const opt = res.options.find(o => o.option_index === routeDetail.option_index);
         if (opt) {
           const filteredLegs = opt.legs.filter(leg => leg.edge_type !== "walk");
@@ -2843,7 +2844,7 @@ export default function App() {
     return () => {
       if (refreshIntervalRef.current) { clearInterval(refreshIntervalRef.current); refreshIntervalRef.current = null; }
     };
-  }, [routeDetail?.option_index, backendOk, from, to, departureTime, stations]);
+  }, [routeDetail?.option_index, backendOk, from, to, departureTime, showDepTime, stations]);
 
   const swap = () => { const t = from; setFrom(to); setTo(t); };
   const toggleStep = (i: number) => setExpandedSteps(prev => {
@@ -3020,7 +3021,13 @@ export default function App() {
                 />
 
                 <div>
-                  <button onClick={() => setShowDepTime(v => !v)}
+                  <button onClick={() => setShowDepTime(v => {
+                    const next = !v;
+                    if (!next) {
+                      setDepartureTime("");
+                    }
+                    return next;
+                  })}
                     className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300 transition-colors py-1.5 px-2 md:p-0">
                     <Clock className="w-3.5 h-3.5 md:w-3 md:h-3" />
                     {showDepTime ? "Retirer l'heure" : "Heure de départ"}

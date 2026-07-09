@@ -325,9 +325,12 @@ def compute_address_route(
 
                 # Ajuster géométriquement le segment de marche de départ (sans nouvel appel HTTP lent)
                 walk_in = src_station.walk_leg
-                diff_in = haversine_m(src_station.lat, src_station.lon, start_lat, start_lon)
+                if start_node_data.get("station_name") == src_station.station_name:
+                    diff_in = 0.0
+                else:
+                    diff_in = haversine_m(src_station.lat, src_station.lon, start_lat, start_lon)
                 walk_in_dist = walk_in.distance_m + diff_in
-                walk_in_dur = walk_duration_seconds(walk_in_dist)
+                walk_in_dur = walk_duration_seconds(walk_in_dist) if walk_in_dist > 0.0 else 0
                 
                 walk_in_geom = list(walk_in.geometry)
                 if walk_in_geom:
@@ -348,9 +351,12 @@ def compute_address_route(
 
                 # Ajuster géométriquement le segment de marche d'arrivée (sans nouvel appel HTTP lent)
                 walk_out = dst_station.walk_leg
-                diff_out = haversine_m(end_lat, end_lon, dst_station.lat, dst_station.lon)
+                if end_node_data.get("station_name") == dst_station.station_name:
+                    diff_out = 0.0
+                else:
+                    diff_out = haversine_m(end_lat, end_lon, dst_station.lat, dst_station.lon)
                 walk_out_dist = walk_out.distance_m + diff_out
-                walk_out_dur = walk_duration_seconds(walk_out_dist)
+                walk_out_dur = walk_duration_seconds(walk_out_dist) if walk_out_dist > 0.0 else 0
 
                 walk_out_geom = list(reversed(walk_out.geometry))
                 if walk_out_geom:
@@ -380,19 +386,28 @@ def compute_address_route(
                     target_name=dst_station.station_name,
                 )
 
-                # Injecter les legs de marche dans le SimulatedJourney
+                # Injecter les legs de marche dans le SimulatedJourney si elles ont une durée > 0
                 opt_departure_time = journey.departure_time - timedelta(seconds=walk_in_actual.duration_seconds)
-                walk_in_leg  = _walk_leg_to_simulated(walk_in_actual, opt_departure_time)
-                walk_out_leg = _walk_leg_to_simulated(walk_out_actual, journey.arrival_time)
-                journey.legs = [walk_in_leg] + journey.legs + [walk_out_leg]
+                legs = []
+                if walk_in_actual.duration_seconds > 0:
+                    walk_in_leg  = _walk_leg_to_simulated(walk_in_actual, opt_departure_time)
+                    legs.append(walk_in_leg)
+                
+                legs += journey.legs
+                
+                if walk_out_actual.duration_seconds > 0:
+                    walk_out_leg = _walk_leg_to_simulated(walk_out_actual, journey.arrival_time)
+                    legs.append(walk_out_leg)
+                    
+                journey.legs = legs
 
                 opt = AddressRouteOption(
                     option_index=len(options),
                     origin=origin,
                     destination=destination,
-                    walk_to_first=walk_in_actual,
+                    walk_to_first=walk_in_actual if walk_in_actual.duration_seconds > 0 else None,
                     journey=journey,
-                    walk_from_last=walk_out_actual,
+                    walk_from_last=walk_out_actual if walk_out_actual.duration_seconds > 0 else None,
                 )
                 metro_dist = compute_route_distance_km(graph, path)
                 opt.distance_km = round(metro_dist + (opt.distance_walk_m / 1000.0), 2)
