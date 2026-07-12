@@ -8,9 +8,13 @@
 
 ---
 
-### <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Lancement de la Version finale (Version 2 & 3)
+### <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go favicon" width="20" /> Lancement de la Version finale (Version 2 & 3)
 
 #### 1. Backend
+
+**Création et activation de l'environnement virtuel :**
+
+* **Sous Windows (PowerShell) :**
 ```powershell
 cd Version2_Version3/backend
 python -m venv .venv
@@ -18,22 +22,46 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-*Configuration pour l'API temps réel PRIM :*
-```bash
-# Sous Windows (Powershell) :
-$env:IDFM_API_KEY="votre_cle_api"
-
-# Sous macOS/Linux :
-export IDFM_API_KEY="votre_cle_api"
+* **Sous Windows (Invite de commandes / CMD) :**
+```cmd
+cd Version2_Version3\backend
+python -m venv .venv
+.\.venv\Scripts\activate.bat
+pip install -r requirements.txt
 ```
-*Ou alors mettre `votre_cle_api` dans un fichier `Version2_Version3/backend/api.env`*
 
-Lancer le serveur :
+* **Sous macOS / Linux :**
+```bash
+cd Version2_Version3/backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+**Configuration pour l'API temps réel PRIM :**
+* *Option 1 : Via les variables d'environnement selon votre OS*
+  - **Sous Windows (PowerShell) :**
+  ```powershell
+  $env:IDFM_API_KEY="votre_cle_api"
+  ```
+  - **Sous Windows (Invite de commandes / CMD) :**
+  ```cmd
+  set IDFM_API_KEY=votre_cle_api
+  ```
+  - **Sous MacOS / Linux :**
+  ```bash
+  export IDFM_API_KEY="votre_cle_api"
+  ```
+* *Option 2 : Créer un fichier `Version2_Version3/backend/api.env` et y coller `votre_cle_api`*
+
+**Lancement du serveur :**
 ```bash
 uvicorn main:app --reload
 ```
+*(Le backend est alors accessible sur : `http://localhost:8000`)*
 
 #### 2. Frontend
+*(Commandes identiques sur tous les OS)*
 ```bash
 cd Version2_Version3/frontend
 npm install
@@ -43,7 +71,7 @@ L'application finale s'exécute sur : `http://localhost:5173`.
 
 ---
 
-## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Présentation du Projet
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go favicon" width="20" /> Présentation du Projet
 
 
 **Paris'Go** est une application web d'optimisation de la mobilité urbaine. L'objectif principal est de concevoir une solution interactive permettant aux usagers du métro parisien d'optimiser leurs trajets au quotidien en réduisant leur temps de déplacement et leur empreinte carbone, tout en s'adaptant aux perturbations en temps réel.
@@ -54,7 +82,7 @@ L'application cible deux profils d'utilisateurs distincts :
 
 ---
 
-## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Valeur Ajoutée du Projet
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go favicon" width="20" /> Valeur Ajoutée du Projet
 
 Face aux solutions existantes sur le marché, Paris'Go propose une combinaison unique de fonctionnalités clés :
 
@@ -65,10 +93,11 @@ Face aux solutions existantes sur le marché, Paris'Go propose une combinaison u
 | **Information retards en temps réel** | ❌ | ❌ | ✅ | ✅ |
 | **Visualisation interactive du réseau** | ❌ | ❌ | ✅ | ✅ |
 | **Calcul de l'empreinte carbone** | ❌ | ❌ | ❌ | ✅ |
+| **Souveraineté des données** | ❌ | ❌ | ❌ | ✅ |
 
 ---
 
-## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Architecture Technique & Évolutions du Graphe
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go favicon" width="20" /> Architecture Technique & Évolutions du Projet
 
 Le projet a été développé de manière incrémentale en trois versions de complexité croissante, réparties dans deux répertoires principaux :
 
@@ -102,10 +131,13 @@ Paris-Go
 * **Double Algorithme en Parallèle :** Lancement simultané des algorithmes Dijkstra et A (utilisant la distance géographique comme heuristique) pour les trajets longue distance, retenant le premier résultat disponible pour optimiser le temps de réponse sous les 3 secondes.
 * **Intégration Temps Réel :** Connexion à l'API PRIM (IDFM) pour récupérer les perturbations actives et les prochains départs. En cas d'indisponibilité, le backend bascule sur un simulateur de trafic local robuste.
 * **Cache Intelligent :** Cache de 60 secondes sur les requêtes d'incidents temps réel pour alléger les appels externes et stabiliser les performances de l'application.
+* **Recherche par Adresses Libres (Géocodage) :** Saisie d'adresses de départ/arrivée quelconques. Le backend intègre l'API Adresse gouv.fr (BAN) avec un repli Nominatim pour géocoder les adresses, calcule la marche d'approche vers les stations les plus proches, et propose un itinéraire mixte (marche + métro) ou 100% à pied.
+* **Info Trafic & Perturbations :** Interface de suivi en temps réel de l'état des lignes et des incidents en cours sur le réseau, alimentée par l'API PRIM.
+* **Accessibilité PMR :** Prise en compte de l'accessibilité en fauteuil roulant pour chaque station et affichage d'indicateurs clairs pour les usagers à mobilité réduite.
 
 ---
 
-## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="22" /> Stack Technique
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go favicon" width="22" /> Stack Technique
 
 ### Backend (FastAPI / Python)
 * **Framework :** FastAPI (pour son asynchronisme et sa documentation interactive Swagger intégrée).
@@ -119,7 +151,7 @@ Paris-Go
 
 ---
 
-## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go logo" width="20" /> Bibliographie & Sources
+## <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go favicon" width="20" /> Bibliographie & Sources
 Données GTFS et API Temps Réel : 
 * [Plateforme d'Île-de-France Mobilités](https://data.iledefrance-mobilites.fr/) 
 * [Plateforme des mobilités de l'API PRIM](https://prim.iledefrance-mobilites.fr/fr) 
