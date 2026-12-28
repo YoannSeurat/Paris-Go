@@ -69,6 +69,10 @@ img {
   background: #0e1118;
 }
 
+.dark .osm-tile-layer {
+  filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(90%) saturate(75%);
+}
+
 /* ────────────────────────────────────────────────────────────
    Custom dark/light tooltip for station name hover
    ──────────────────────────────────────────────────────────── */

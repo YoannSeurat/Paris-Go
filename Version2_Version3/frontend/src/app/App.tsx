@@ -1105,14 +1105,20 @@ function CustomMap({
     initializedRef.current = true;
 
     const map = L.map(container, { center: [48.856, 2.352], zoom: 14, minZoom: 11, zoomControl: true, preferCanvas: true });
-    const tileUrl = isDarkMode
-      ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-      : "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png";
-    const tileLayer = L.tileLayer(tileUrl, {
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
-      subdomains: "abcd", maxZoom: 19,
+    const cartoKey = (import.meta.env.VITE_CARTO_API_KEY || "").trim();
+    const getTileUrl = (dark: boolean) =>
+      cartoKey
+        ? `https://{s}.basemaps.cartocdn.com/${dark ? "dark_all" : "light_all"}/{z}/{x}/{y}{r}.png?key=${encodeURIComponent(cartoKey)}`
+        : "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+    const tileLayer = L.tileLayer(getTileUrl(isDarkMode), {
+      attribution: cartoKey
+        ? '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
+        : '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      ...(cartoKey ? { subdomains: "abcd" } : { className: "osm-tile-layer" }),
+      maxZoom: 19,
     }).addTo(map);
     (map as any)._tileLayer = tileLayer;
+    (map as any)._getTileUrl = getTileUrl;
 
     networkLayerRef.current = L.layerGroup().addTo(map);
     routeLayerRef.current = L.layerGroup().addTo(map);
@@ -1129,10 +1135,8 @@ function CustomMap({
 
   useEffect(() => {
     const map = mapRef.current as any;
-    if (map && map._tileLayer) {
-      map._tileLayer.setUrl(isDarkMode
-        ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-        : "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png");
+    if (map && map._tileLayer && map._getTileUrl) {
+      map._tileLayer.setUrl(map._getTileUrl(isDarkMode));
     }
   }, [isDarkMode]);
 
@@ -2964,7 +2968,11 @@ export default function App() {
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b shrink-0 border-slate-200 dark:border-white/8">
           <div className="flex items-center gap-2.5">
-            {isDarkMode ? (<img src="/logo_dark.png" alt="Paris'Go Logo" className="w-32 h-8 object-contain" />) : (<img src="/logo.png" alt="Paris'Go Logo" className="w-32 h-8 object-contain" />)}
+            {isDarkMode ? (
+              <img src={`${import.meta.env.BASE_URL}logo_dark.png`} alt="Paris'Go Logo" className="w-32 h-8 object-contain" />
+            ) : (
+              <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Paris'Go Logo" className="w-32 h-8 object-contain" />
+            )}
           </div>
           <div className="flex items-center gap-0.5">
             <button onClick={() => setSidebarView("search")}
