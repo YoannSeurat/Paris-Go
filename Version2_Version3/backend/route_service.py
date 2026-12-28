@@ -127,55 +127,43 @@ def _get_options(graph, source: str, target: str, max_options: int) -> list[tupl
 def make_gtfs_fallback(graph_data: dict, current_time: datetime):
     def gtfs_fallback(stop_id: str, route_id: str) -> list[dict]:
         try:
-            trips_df = graph_data.get("trips")
-            stop_times_df = graph_data.get("stop_times")
-            if trips_df is None or stop_times_df is None or trips_df.empty or stop_times_df.empty:
-                return []
-
-            route_trips = trips_df[trips_df["route_id"] == route_id]
-            if route_trips.empty:
-                return []
-
-            trip_ids = set(route_trips["trip_id"])
-            stop_times = stop_times_df[
-                (stop_times_df["trip_id"].isin(trip_ids)) &
-                (stop_times_df["stop_id"] == stop_id)
-            ].copy()
-            if stop_times.empty:
-                return []
-
-            stop_times = stop_times.merge(
-                route_trips[["trip_id", "service_id", "trip_headsign"]],
-                on="trip_id",
-                how="left"
-            )
-
-            from temporal_routing import get_active_service_ids, _parse_gtfs_time_to_seconds
+            from temporal_routing import get_active_service_ids
+            from schedule_db import query_stop_departures
 
             paris_tz = ZoneInfo("Europe/Paris")
-            nonlocal current_time
-            if current_time.tzinfo is None:
-                current_time = current_time.replace(tzinfo=timezone.utc)
+            base_time = current_time
+            if base_time.tzinfo is None:
+                base_time = base_time.replace(tzinfo=timezone.utc)
 
-            current_time_paris = current_time.astimezone(paris_tz)
+            current_time_paris = base_time.astimezone(paris_tz)
 
             departures = []
-            for offset in [0, 1]:
+            for offset in (0, 1):
+                remaining = 5 - len(departures)
+                if remaining <= 0:
+                    break
                 service_date = current_time_paris.date() + timedelta(days=offset)
                 active_services = get_active_service_ids(graph_data, service_date)
-                day_stops = stop_times[stop_times["service_id"].isin(active_services)]
-                for row in day_stops.itertuples():
-                    dep_seconds = _parse_gtfs_time_to_seconds(row.departure_time)
-                    if dep_seconds is None:
-                        continue
-                    dep_dt = datetime.combine(service_date, datetime.min.time(), tzinfo=paris_tz) + timedelta(seconds=dep_seconds)
+                day_midnight = datetime.combine(service_date, datetime.min.time(), tzinfo=paris_tz)
+                min_dep_sec = max(0, int((current_time_paris - day_midnight).total_seconds()))
+
+                rows = query_stop_departures(
+                    graph_data,
+                    stop_id=stop_id,
+                    route_id=route_id,
+                    min_departure_seconds=min_dep_sec,
+                    active_service_ids=active_services,
+                    limit=remaining,
+                )
+                for row in rows:
+                    dep_dt = day_midnight + timedelta(seconds=row["departure_seconds"])
                     if dep_dt >= current_time_paris:
                         departures.append({
                             "line": route_id,
-                            "destination": str(getattr(row, "trip_headsign", "") or ""),
+                            "destination": row["trip_headsign"],
                             "expected": dep_dt.isoformat(),
                             "aimed": dep_dt.isoformat(),
-                            "dep_dt": dep_dt
+                            "dep_dt": dep_dt,
                         })
 
             departures.sort(key=lambda d: d["dep_dt"])
@@ -184,7 +172,7 @@ def make_gtfs_fallback(graph_data: dict, current_time: datetime):
                     "line": d["line"],
                     "destination": d["destination"],
                     "expected": d["expected"],
-                    "aimed": d["aimed"]
+                    "aimed": d["aimed"],
                 }
                 for d in departures[:5]
             ]

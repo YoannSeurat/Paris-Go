@@ -43,6 +43,7 @@ from schemas import (
     WalkLegOut,
     SimulatedJourneySummaryOut,
 )
+from schedule_db import release_heavy_graph_data
 from temporal_routing import warmup_schedule_index
 import traffic_service
 
@@ -61,10 +62,11 @@ async def lifespan(app: FastAPI):
     app.state.metro_gtfs_last_modified = gtfs_last_modified
     app.state.graph_data = graph_data
 
-    # Pré-construire l'index horaire en arrière-plan pour que le premier
-    # appel de trajet soit instantané (sans bloquer le démarrage du serveur).
+    # Pré-construire l'index horaire SQLite en arrière-plan puis libérer les
+    # DataFrames pandas lourds (stop_times, trips, transfers) de la RAM.
     def run_warmup_and_time():
-        warmup_schedule_index(graph_data)
+        warmup_schedule_index(graph_data, gtfs_last_modified=gtfs_last_modified)
+        release_heavy_graph_data(graph_data)
         elapsed = time.perf_counter() - START_TIME
         print(f"[STARTUP] Backend entièrement chargé en {elapsed:.2f}s")
 

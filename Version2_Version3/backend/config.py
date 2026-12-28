@@ -16,6 +16,8 @@ OPTIONAL_FILES_TO_LOAD = ["calendar.txt", "calendar_dates.txt"]
 CACHE_META_FILE = os.path.join(DATA_DIR, "gtfs_meta.json")
 GRAPH_PICKLE = os.path.join(DATA_DIR, "transit_graph.pkl")
 GRAPH_META = os.path.join(DATA_DIR, "transit_graph_meta.json")
+SCHEDULE_DB = os.path.join(DATA_DIR, "schedule.db")
+SCHEDULE_DB_META = os.path.join(DATA_DIR, "schedule_db_meta.json")
 ACCEPTED_ROUTE_TYPES = {1, 2, 12}
 # Pour route_type 2 (train), seuls les RER A–E sont conservés.
 # Les Transiliens (H, J, K, L, N, P, R, U, V) et TER sont exclus.

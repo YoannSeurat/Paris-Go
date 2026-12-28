@@ -1,14 +1,19 @@
-import io
+import gc
 import json
 import os
+import tempfile
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pandas as pd
 import requests
 
 from config import CACHE_FALLBACK_MESSAGE, CACHE_META_FILE, DATA_DIR, FILES_TO_LOAD, GTFS_URL, OPTIONAL_FILES_TO_LOAD
 from config import ACCEPTED_ROUTE_TYPES, RER_SHORT_NAMES
+
+STOP_TIMES_COLUMNS = {"trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"}
+DOWNLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+CSV_CHUNK_ROWS = 100_000
 
 
 def ensure_cache_dir():
@@ -77,8 +82,11 @@ def load_from_cache() -> dict:
         csv_path = os.path.join(DATA_DIR, file_name.replace(".txt", ".csv"))
         if not os.path.exists(csv_path):
             continue
-        df = pd.read_csv(csv_path, low_memory=False)
         key = file_name.replace(".txt", "")
+        read_kwargs = {"low_memory": False}
+        if key == "stop_times":
+            read_kwargs["usecols"] = lambda col: col in STOP_TIMES_COLUMNS
+        df = pd.read_csv(csv_path, **read_kwargs)
         dataframes[key] = df
         print(f"    Chargé depuis cache : {file_name} ({len(df)} lignes)")
     return dataframes
@@ -92,25 +100,210 @@ def save_to_cache(dataframes: dict):
         print(f"    Sauvegardé : {key}.csv ({len(df)} lignes)")
 
 
-def download_gtfs() -> dict | None:
-    print(" Téléchargement du fichier GTFS statique (peut être lourd ~100Mo+)...")
+def _find_zip_member(archive: zipfile.ZipFile, target_filename: str) -> str | None:
+    for member_name in archive.namelist():
+        if os.path.basename(member_name) == target_filename:
+            return member_name
+    return None
+
+
+def _filter_routes_df(routes: pd.DataFrame) -> pd.DataFrame:
+    transit_routes = routes[routes["route_type"].isin(ACCEPTED_ROUTE_TYPES)]
+    is_train = transit_routes["route_type"].isin({2, 12})
+    is_rer = transit_routes["route_short_name"].isin(RER_SHORT_NAMES)
+    return transit_routes[~is_train | is_rer]
+
+
+def _write_chunk_to_csv(df: pd.DataFrame, csv_path: str, wrote_header: bool) -> bool:
+    mode = "a" if wrote_header else "w"
+    df.to_csv(csv_path, index=False, mode=mode, header=not wrote_header)
+    return True
+
+
+def _stream_gtfs_zip_to_disk() -> str:
+    ensure_cache_dir()
+    fd, tmp_zip_path = tempfile.mkstemp(dir=DATA_DIR, prefix="gtfs_download_", suffix=".zip")
     try:
-        response = requests.get(GTFS_URL, timeout=120)
-        response.raise_for_status()
-        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-            print(" Extraction des fichiers...")
-            dataframes = {}
-            wanted_files = set(FILES_TO_LOAD + OPTIONAL_FILES_TO_LOAD)
-            for file_name in archive.namelist():
-                if any(file_name.endswith(file_suffix) for file_suffix in wanted_files):
-                    df = pd.read_csv(archive.open(file_name), low_memory=False)
-                    key = file_name.replace(".txt", "")
-                    dataframes[key] = df
-                    print(f"    Extrait : {file_name} ({len(df)} lignes)")
-        return dataframes
+        with os.fdopen(fd, "wb") as tmp_file:
+            with requests.get(GTFS_URL, stream=True, timeout=120) as response:
+                response.raise_for_status()
+                for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
+                    if chunk:
+                        tmp_file.write(chunk)
+        return tmp_zip_path
+    except Exception:
+        if os.path.exists(tmp_zip_path):
+            os.unlink(tmp_zip_path)
+        raise
+
+
+def _extract_and_filter_gtfs_zip(zip_path: str) -> None:
+    """
+    Extrait et filtre les fichiers GTFS directement depuis le zip sur disque,
+    fichier par fichier et par chunks, en écrivant les CSV filtrés sur disque
+    pour éviter de charger stop_times.txt complet en RAM.
+    """
+    staged_files: dict[str, str] = {}
+    try:
+        def stage_path(key: str) -> str:
+            path = os.path.join(DATA_DIR, f".{key}.csv.tmp")
+            staged_files[key] = path
+            return path
+
+        with zipfile.ZipFile(zip_path, "r") as archive:
+            print(" Extraction et filtrage en streaming (métro + RER A-E uniquement)...")
+
+            # 1. Routes (petit fichier)
+            metro_route_ids: set = set()
+            routes_member = _find_zip_member(archive, "routes.txt")
+            if routes_member:
+                with archive.open(routes_member) as fh:
+                    routes_df = pd.read_csv(fh, low_memory=False)
+                total_routes = len(routes_df)
+                routes_df = _filter_routes_df(routes_df)
+                metro_route_ids = set(routes_df["route_id"])
+                routes_df.to_csv(stage_path("routes"), index=False)
+                print(f"    Routes : {total_routes} -> {len(routes_df)}")
+                del routes_df
+                gc.collect()
+
+            # 2. Trips (filtré par chunks)
+            metro_trip_ids: set = set()
+            metro_service_ids: set = set()
+            trips_member = _find_zip_member(archive, "trips.txt")
+            if trips_member:
+                trips_out = stage_path("trips")
+                wrote_header = False
+                total_trips = 0
+                kept_trips = 0
+                with archive.open(trips_member) as fh:
+                    for chunk in pd.read_csv(fh, chunksize=CSV_CHUNK_ROWS, low_memory=False):
+                        total_trips += len(chunk)
+                        filtered = chunk[chunk["route_id"].isin(metro_route_ids)] if metro_route_ids else chunk.iloc[0:0]
+                        if not filtered.empty or not wrote_header:
+                            wrote_header = _write_chunk_to_csv(filtered, trips_out, wrote_header)
+                        if not filtered.empty:
+                            kept_trips += len(filtered)
+                            metro_trip_ids.update(filtered["trip_id"].dropna().unique())
+                            if "service_id" in filtered.columns:
+                                metro_service_ids.update(filtered["service_id"].dropna().unique())
+                        del chunk, filtered
+                print(f"    Trips : {total_trips} -> {kept_trips}")
+                gc.collect()
+
+            # 3. Stop times (fichier massif — filtré par chunks + colonnes utiles uniquement)
+            metro_stop_ids: set = set()
+            stop_times_member = _find_zip_member(archive, "stop_times.txt")
+            if stop_times_member:
+                stop_times_out = stage_path("stop_times")
+                wrote_header = False
+                total_stop_times = 0
+                kept_stop_times = 0
+                with archive.open(stop_times_member) as fh:
+                    reader = pd.read_csv(
+                        fh,
+                        chunksize=CSV_CHUNK_ROWS,
+                        usecols=lambda col: col in STOP_TIMES_COLUMNS,
+                        low_memory=False,
+                    )
+                    for chunk in reader:
+                        total_stop_times += len(chunk)
+                        filtered = chunk[chunk["trip_id"].isin(metro_trip_ids)] if metro_trip_ids else chunk.iloc[0:0]
+                        if not filtered.empty or not wrote_header:
+                            wrote_header = _write_chunk_to_csv(filtered, stop_times_out, wrote_header)
+                        if not filtered.empty:
+                            kept_stop_times += len(filtered)
+                            metro_stop_ids.update(filtered["stop_id"].dropna().unique())
+                        del chunk, filtered
+                print(f"    Passages : {total_stop_times} -> {kept_stop_times}")
+                gc.collect()
+
+            # 4. Stops (quais + stations parentes physiques)
+            metro_stops_all_ids: set = set()
+            stops_member = _find_zip_member(archive, "stops.txt")
+            if stops_member:
+                with archive.open(stops_member) as fh:
+                    stops_df = pd.read_csv(fh, low_memory=False)
+                total_stops = len(stops_df)
+                if metro_stop_ids:
+                    direct_stops = stops_df[stops_df["stop_id"].isin(metro_stop_ids)]
+                    parent_station_ids = set()
+                    if "parent_station" in direct_stops.columns:
+                        parent_station_ids = set(direct_stops["parent_station"].dropna().unique())
+                    stops_df = stops_df[
+                        stops_df["stop_id"].isin(metro_stop_ids)
+                        | stops_df["stop_id"].isin(parent_station_ids)
+                    ]
+                    del direct_stops
+                metro_stops_all_ids = set(stops_df["stop_id"])
+                stops_df.to_csv(stage_path("stops"), index=False)
+                print(f"    Arrêts : {total_stops} -> {len(stops_df)}")
+                del stops_df
+                gc.collect()
+
+            # 5. Transfers (filtré par chunks)
+            transfers_member = _find_zip_member(archive, "transfers.txt")
+            if transfers_member:
+                transfers_out = stage_path("transfers")
+                wrote_header = False
+                with archive.open(transfers_member) as fh:
+                    for chunk in pd.read_csv(fh, chunksize=CSV_CHUNK_ROWS, low_memory=False):
+                        if metro_stops_all_ids:
+                            filtered = chunk[
+                                chunk["from_stop_id"].isin(metro_stops_all_ids)
+                                & chunk["to_stop_id"].isin(metro_stops_all_ids)
+                            ]
+                        else:
+                            filtered = chunk
+                        if not filtered.empty or not wrote_header:
+                            wrote_header = _write_chunk_to_csv(filtered, transfers_out, wrote_header)
+                        del chunk, filtered
+                gc.collect()
+
+            # 6. Calendar & calendar_dates (optionnels)
+            for opt_file in OPTIONAL_FILES_TO_LOAD:
+                opt_member = _find_zip_member(archive, opt_file)
+                if not opt_member:
+                    continue
+                opt_key = opt_file.replace(".txt", "")
+                opt_out = stage_path(opt_key)
+                wrote_header = False
+                with archive.open(opt_member) as fh:
+                    for chunk in pd.read_csv(fh, chunksize=CSV_CHUNK_ROWS, low_memory=False):
+                        if metro_service_ids and "service_id" in chunk.columns:
+                            filtered = chunk[chunk["service_id"].isin(metro_service_ids)]
+                        else:
+                            filtered = chunk
+                        if not filtered.empty or not wrote_header:
+                            wrote_header = _write_chunk_to_csv(filtered, opt_out, wrote_header)
+                        del chunk, filtered
+                gc.collect()
+
+        # Remplacement atomique des fichiers de cache une fois tout réussi
+        for key, tmp_csv in staged_files.items():
+            final_csv = os.path.join(DATA_DIR, f"{key}.csv")
+            os.replace(tmp_csv, final_csv)
+        staged_files.clear()
+    finally:
+        for tmp_csv in staged_files.values():
+            if os.path.exists(tmp_csv):
+                os.unlink(tmp_csv)
+
+
+def download_gtfs() -> dict | None:
+    print(" Téléchargement en streaming du fichier GTFS statique (~100Mo+)...")
+    tmp_zip_path = None
+    try:
+        tmp_zip_path = _stream_gtfs_zip_to_disk()
+        _extract_and_filter_gtfs_zip(tmp_zip_path)
     except Exception as exc:
         print(f" Erreur lors du téléchargement du GTFS : {exc}")
         return None
+    finally:
+        if tmp_zip_path and os.path.exists(tmp_zip_path):
+            os.unlink(tmp_zip_path)
+
+    return load_from_cache()
 
 
 def clean_gtfs_data(dataframes: dict) -> dict:
@@ -239,9 +432,7 @@ def fetch_static_gtfs() -> tuple[dict | None, str | None]:
             return dataframes, meta.get("gtfs_last_modified")
         return None, None
 
-    # Nettoyage des données nouvellement téléchargées avant de les mettre en cache
-    dataframes = clean_gtfs_data(dataframes)
-    save_to_cache(dataframes)
+    # Les données téléchargées sont déjà filtrées et écrites dans le cache sur disque
     save_cache_meta(remote_last_modified)
 
     return dataframes, remote_last_modified
@@ -258,20 +449,19 @@ def process_graph_data(gtfs_data: dict) -> dict | None:
     calendar = gtfs_data.get("calendar")
     calendar_dates = gtfs_data.get("calendar_dates")
 
-    metro_routes = routes[routes["route_type"].isin(ACCEPTED_ROUTE_TYPES)]
-    # Parmi les trains (type 2/12), garder uniquement les RER A–E
-    is_train = metro_routes["route_type"].isin({2, 12})
-    is_rer   = metro_routes["route_short_name"].isin(RER_SHORT_NAMES)
-    metro_routes = metro_routes[~is_train | is_rer]
+    metro_routes = _filter_routes_df(routes)
     metro_route_ids = set(metro_routes["route_id"])
     print(f"{len(metro_routes)} lignes identifiées (métro + RER A-E).")
 
-    metro_trips = trips[trips["route_id"].isin(metro_route_ids)]
+    trip_mask = trips["route_id"].isin(metro_route_ids)
+    metro_trips = trips if trip_mask.all() else trips[trip_mask]
     metro_trip_ids = set(metro_trips["trip_id"])
 
-    metro_stop_times = stop_times[stop_times["trip_id"].isin(metro_trip_ids)].copy()
+    st_mask = stop_times["trip_id"].isin(metro_trip_ids)
+    metro_stop_times = stop_times if st_mask.all() else stop_times[st_mask].copy()
     metro_stop_ids = set(metro_stop_times["stop_id"])
-    metro_stops = stops[stops["stop_id"].isin(metro_stop_ids)]
+    stop_mask = stops["stop_id"].isin(metro_stop_ids)
+    metro_stops = stops if stop_mask.all() else stops[stop_mask]
 
     print(f"  {len(metro_stop_times)} passages extraits | {len(metro_stops)} stations")
 

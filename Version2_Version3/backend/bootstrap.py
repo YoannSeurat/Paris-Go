@@ -1,3 +1,5 @@
+import gc
+
 from gtfs_service import fetch_static_gtfs, process_graph_data
 from graph_builder import get_or_build_graph
 
@@ -14,6 +16,8 @@ def build_metro_graph() -> tuple:
         raise RuntimeError("Impossible de charger les données GTFS")
 
     graph_data = process_graph_data(gtfs_raw)
+    del gtfs_raw
+    gc.collect()
     if graph_data is None:
         raise RuntimeError("Impossible de traiter les données GTFS")
 
@@ -21,6 +25,7 @@ def build_metro_graph() -> tuple:
         gtfs_last_modified=gtfs_last_modified,
         load_gtfs_callback=lambda: graph_data,
     )
+    gc.collect()
 
     import networkx as nx
 

@@ -38,6 +38,7 @@ Cache : le graphe construit est sérialisé en pickle dans ../data/.
 Il est rechargé sans reconstruction tant que le Last-Modified GTFS n'a pas changé.
 """
 
+import gc
 import json
 import os
 import pickle
@@ -542,6 +543,8 @@ def build_networkx_graph(
 
     # Arêtes de trajet
     build_line_edges(graph, stop_times_df, trips_df, route_short_names)
+    del stop_times_df, trip_to_route
+    gc.collect()
     print(f"[GRAPH] Arcs après lignes : {graph.number_of_edges()}")
 
     # Arêtes de correspondance

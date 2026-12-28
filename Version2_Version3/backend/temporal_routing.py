@@ -17,6 +17,13 @@ import networkx as nx
 import pandas as pd
 
 from graph_builder import find_nodes_by_station_name
+from schedule_db import (
+    build_disk_schedule_db,
+    count_segments,
+    ensure_schedule_db,
+    load_all_service_ids,
+    query_segment_candidates,
+)
 
 
 PEDESTRIAN_SPEED_KMH = 4.0  # km/h
@@ -416,11 +423,20 @@ def get_active_service_ids(graph_data: dict, service_date: date) -> set[str]:
     if cache_key in graph_data:
         return graph_data[cache_key]
 
-    trips_df = graph_data.get("trips")
-    if trips_df is None or trips_df.empty or "service_id" not in trips_df.columns:
+    base_service_ids = graph_data.get("_all_service_ids")
+    if base_service_ids is None:
+        trips_df = graph_data.get("trips")
+        if trips_df is not None and not trips_df.empty and "service_id" in trips_df.columns:
+            base_service_ids = set(trips_df["service_id"].dropna().astype(str).unique())
+        elif graph_data.get("_schedule_db_path") or graph_data.get("_schedule_db_conn") is not None:
+            base_service_ids = load_all_service_ids(graph_data)
+        else:
+            return set()
+        graph_data["_all_service_ids"] = base_service_ids
+
+    if not base_service_ids:
         return set()
 
-    base_service_ids = set(trips_df["service_id"].dropna().astype(str).unique())
     active_service_ids = set(base_service_ids)
 
     calendar_df = graph_data.get("calendar")
@@ -455,99 +471,30 @@ def get_active_service_ids(graph_data: dict, service_date: date) -> set[str]:
     return result
 
 
-def _build_segment_schedule_index(graph_data: dict) -> dict[tuple[str, str, str], list[dict]]:
-    cached_index = graph_data.get("_segment_schedule_index")
-    if cached_index is not None:
-        return cached_index
+def _candidate_to_scheduled_leg(
+    candidate: dict,
+    service_date: date,
+    current_time: datetime,
+) -> dict | None:
+    service_midnight = datetime.combine(service_date, datetime.min.time(), tzinfo=timezone.utc)
+    departure_dt = service_midnight + timedelta(seconds=candidate["departure_seconds"])
+    if departure_dt < current_time:
+        return None
 
-    trips_df = graph_data.get("trips")
-    stop_times_df = graph_data.get("stop_times")
-    if trips_df is None or stop_times_df is None or trips_df.empty or stop_times_df.empty:
-        graph_data["_segment_schedule_index"] = {}
-        return graph_data["_segment_schedule_index"]
+    arrival_dt = service_midnight + timedelta(seconds=candidate["arrival_seconds"])
+    if arrival_dt < departure_dt:
+        arrival_dt += timedelta(days=1)
 
-    trip_meta = trips_df[["trip_id", "route_id", "service_id"]].copy()
-    if "direction_id" in trips_df.columns:
-        trip_meta["direction_id"] = trips_df["direction_id"]
-    else:
-        trip_meta["direction_id"] = 0
-    # trip_headsign = vrai terminus GTFS de CE trip precis. Fiable car
-    # specifique au trip reellement trouve, contrairement a la destination
-    # pre-agregee par arete (ambigue sur le tronc commun des lignes a
-    # embranchement comme la 7, 13, 3B, 7B).
-    if "trip_headsign" in trips_df.columns:
-        trip_meta["trip_headsign"] = trips_df["trip_headsign"].fillna("").astype(str)
-    else:
-        trip_meta["trip_headsign"] = ""
-
-    schedule = stop_times_df.copy()
-    schedule = schedule.merge(trip_meta, on="trip_id", how="left")
-    schedule = schedule.sort_values(["trip_id", "stop_sequence"]).copy()
-    schedule["next_stop_id"] = schedule.groupby("trip_id")["stop_id"].shift(-1)
-    schedule["next_departure_time"] = schedule.groupby("trip_id")["departure_time"].shift(-1)
-    schedule["next_arrival_time"] = schedule.groupby("trip_id")["arrival_time"].shift(-1)
-
-    schedule = schedule[
-        schedule["next_stop_id"].notna()
-        & schedule["route_id"].notna()
-        & schedule["service_id"].notna()
-    ].copy()
-
-    schedule["departure_seconds"] = schedule["departure_time"].apply(_parse_gtfs_time_to_seconds)
-    schedule["arrival_seconds"] = schedule["next_arrival_time"].apply(_parse_gtfs_time_to_seconds)
-    schedule = schedule[
-        schedule["departure_seconds"].notna()
-        & schedule["arrival_seconds"].notna()
-    ].copy()
-
-    schedule["departure_seconds"] = schedule["departure_seconds"].astype(int)
-    schedule["arrival_seconds"] = schedule["arrival_seconds"].astype(int)
-    schedule["route_id"] = schedule["route_id"].astype(str)
-    schedule["service_id"] = schedule["service_id"].astype(str)
-    schedule["stop_id"] = schedule["stop_id"].astype(str)
-    schedule["next_stop_id"] = schedule["next_stop_id"].astype(str)
-
-    index: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
-    for row in schedule.itertuples(index=False):
-        key = (row.stop_id, row.next_stop_id, row.route_id)
-        index[key].append(
-            {
-                "trip_id": str(row.trip_id),
-                "service_id": str(row.service_id),
-                "direction_id": int(getattr(row, "direction_id", 0) or 0),
-                "trip_headsign": str(getattr(row, "trip_headsign", "") or ""),
-                "departure_seconds": int(row.departure_seconds),
-                "arrival_seconds": int(row.arrival_seconds),
-                "travel_seconds": int(row.arrival_seconds - row.departure_seconds),
-            }
-        )
-
-    for key in index:
-        index[key].sort(key=lambda item: (item["departure_seconds"], item["arrival_seconds"], item["trip_id"]))
-
-    graph_data["_segment_schedule_index"] = dict(index)
-
-    # Index complementaire : pour chaque trip_id, l'ensemble des stop_id
-    # qu'il dessert. Sert a departager deux branches qui partagent le meme
-    # (u, v, route_id, direction_id) sur un tronc commun : on ne garde que
-    # les trips qui desservent bien la station finale reellement empruntee
-    # par le voyageur sur cette ligne.
-    trip_stops_index: dict[str, set] = defaultdict(set)
-    for row in stop_times_df[["trip_id", "stop_id"]].itertuples(index=False):
-        trip_stops_index[str(row.trip_id)].add(str(row.stop_id))
-    graph_data["_trip_stops_index"] = dict(trip_stops_index)
-
-    return graph_data["_segment_schedule_index"]
-
-
-def _get_trip_stops_index(graph_data: dict) -> dict[str, set]:
-    """Construit (si besoin) et retourne l'index trip_id -> {stop_id desservis}."""
-    cached = graph_data.get("_trip_stops_index")
-    if cached is not None:
-        return cached
-    # Force la construction (effet de bord de _build_segment_schedule_index)
-    _build_segment_schedule_index(graph_data)
-    return graph_data.get("_trip_stops_index", {})
+    return {
+        "trip_id": candidate["trip_id"],
+        "service_id": candidate["service_id"],
+        "direction_id": candidate["direction_id"],
+        "trip_headsign": candidate.get("trip_headsign", ""),
+        "departure_time": departure_dt,
+        "arrival_time": arrival_dt,
+        "wait_time_seconds": int((departure_dt - current_time).total_seconds()),
+        "travel_time_seconds": int((arrival_dt - departure_dt).total_seconds()),
+    }
 
 
 def _find_next_scheduled_leg_impl(
@@ -556,105 +503,42 @@ def _find_next_scheduled_leg_impl(
     to_stop_id: str,
     route_id: str,
     current_time: datetime,
-    direction_id: int | None = None,   # NOUVEAU
-    via_stop_id: str | None = None,    # NOUVEAU : derniere station du segment reellement emprunte
+    direction_id: int | None = None,
+    via_stop_id: str | None = None,
 ) -> dict | None:
-    schedule_index = _build_segment_schedule_index(graph_data)
-    candidates = schedule_index.get((str(from_stop_id), str(to_stop_id), str(route_id)), [])
-    if not candidates:
-        print(f"[DEBUG SCHED] cle absente de l'index: ({from_stop_id!r}, {to_stop_id!r}, {route_id!r}) | index_size={len(schedule_index)}")
+    if not ensure_schedule_db(graph_data):
         return None
-
-    n_before_dir = len(candidates)
-    # Filtrer par direction si connue — c'est ici qu'on élimine les trains
-    # qui vont vers Mairie d'Ivry quand on veut Villejuif
-    if direction_id is not None:
-        candidates = [c for c in candidates if c["direction_id"] == direction_id]
-    if not candidates:
-        print(f"[DEBUG SCHED] direction_id={direction_id} a tout elimine ({n_before_dir} candidats avant)")
-        return None
-
-    n_before_via = len(candidates)
-    # Filtrer par la station finale reellement empruntee sur cette ligne.
-    # Indispensable sur le tronc commun d'une ligne a embranchement : deux
-    # branches differentes peuvent partager le meme (from_stop_id,
-    # to_stop_id, route_id, direction_id), et seul le fait de savoir que le
-    # trip dessert bien via_stop_id plus loin permet de determiner la bonne
-    # branche (et donc le bon terminus/trip_headsign).
-    if via_stop_id is not None:
-        trip_stops_index = _get_trip_stops_index(graph_data)
-        via_filtered = [
-            c for c in candidates
-            if str(via_stop_id) in trip_stops_index.get(c["trip_id"], set())
-        ]
-        print(f"[DEBUG SCHED] via_stop_id={via_stop_id!r} : {len(via_filtered)}/{n_before_via} candidats desservent cette station")
-        if via_filtered:
-            candidates = via_filtered
-        # Si aucun trip ne dessert via_stop_id (donnees GTFS incompletes ou
-        # incoherentes), on garde les candidats non filtres plutot que de
-        # renvoyer aucun resultat — mieux vaut un terminus potentiellement
-        # imprecis qu'aucun horaire du tout.
 
     search_dates = [current_time.date() + timedelta(days=offset) for offset in range(0, 4)]
-    for service_date in search_dates:
-        candidate_choice = _select_leg_for_service_date(graph_data, candidates, service_date, current_time)
-        if candidate_choice is not None:
-            return candidate_choice
-    print(f"[DEBUG SCHED] aucun service actif trouve sur {len(search_dates)} jours pour {len(candidates)} candidats restants")
-    return None
 
+    via_attempts = [via_stop_id, None] if via_stop_id is not None else [None]
+    for active_via in via_attempts:
+        for service_date in search_dates:
+            if service_date < current_time.date():
+                continue
 
-def _select_leg_for_service_date(
-    graph_data: dict,
-    candidates: list[dict],
-    service_date: date,
-    current_time: datetime,
-) -> dict | None:
-    # Service dates in the past relative to current_time can't contain future departures
-    if service_date < current_time.date():
-        return None
+            active_service_ids = get_active_service_ids(graph_data, service_date)
+            service_midnight = datetime.combine(service_date, datetime.min.time(), tzinfo=timezone.utc)
+            min_dep_sec = max(0, int((current_time - service_midnight).total_seconds()))
 
-    active_service_ids = get_active_service_ids(graph_data, service_date)
-
-    # Convert current_time to seconds since midnight of service_date in UTC
-    service_midnight = datetime.combine(service_date, datetime.min.time(), tzinfo=timezone.utc)
-    current_seconds = int((current_time - service_midnight).total_seconds())
-
-    # Binary search to find the first candidate with departure_seconds >= current_seconds
-    low = 0
-    high = len(candidates)
-    while low < high:
-        mid = (low + high) // 2
-        if candidates[mid]["departure_seconds"] < current_seconds:
-            low = mid + 1
-        else:
-            high = mid
-
-    for i in range(low, len(candidates)):
-        candidate = candidates[i]
-        if active_service_ids and candidate["service_id"] not in active_service_ids:
-            continue
-
-        departure_dt = service_midnight + timedelta(seconds=candidate["departure_seconds"])
-        if departure_dt < current_time:
-            continue
-
-        arrival_dt = service_midnight + timedelta(seconds=candidate["arrival_seconds"])
-        if arrival_dt < departure_dt:
-            arrival_dt += timedelta(days=1)
-
-        return {
-            "trip_id": candidate["trip_id"],
-            "service_id": candidate["service_id"],
-            "direction_id": candidate["direction_id"],
-            "trip_headsign": candidate.get("trip_headsign", ""),
-            "departure_time": departure_dt,
-            "arrival_time": arrival_dt,
-            "wait_time_seconds": int((departure_dt - current_time).total_seconds()),
-            "travel_time_seconds": int((arrival_dt - departure_dt).total_seconds()),
-        }
+            candidates = query_segment_candidates(
+                graph_data,
+                from_stop_id=from_stop_id,
+                to_stop_id=to_stop_id,
+                route_id=route_id,
+                min_departure_seconds=min_dep_sec,
+                direction_id=direction_id,
+                via_stop_id=active_via,
+                active_service_ids=active_service_ids,
+                limit=1,
+            )
+            if candidates:
+                leg = _candidate_to_scheduled_leg(candidates[0], service_date, current_time)
+                if leg is not None:
+                    return leg
 
     return None
+
 
 def _find_next_scheduled_departures_impl(
     graph_data: dict,
@@ -665,55 +549,40 @@ def _find_next_scheduled_departures_impl(
     direction_id: int | None = None,
     limit: int = 5,
 ) -> list[dict]:
-
-    schedule_index = _build_segment_schedule_index(graph_data)
-
-    candidates = schedule_index.get(
-        (str(from_stop_id), str(to_stop_id), str(route_id)),
-        [],
-    )
-
-    if not candidates:
+    if not ensure_schedule_db(graph_data):
         return []
 
-    if direction_id is not None:
-        candidates = [
-            c for c in candidates
-            if c["direction_id"] == direction_id
-        ]
-
-    if not candidates:
-        return []
-
-    departures = []
-
-    search_dates = [
-        current_time.date() + timedelta(days=i)
-        for i in range(4)
-    ]
+    departures: list[dict] = []
+    search_dates = [current_time.date() + timedelta(days=i) for i in range(4)]
 
     for service_date in search_dates:
+        if service_date < current_time.date():
+            continue
 
-        current = current_time
-
-        while len(departures) < limit:
-
-            leg = _select_leg_for_service_date(
-                graph_data,
-                candidates,
-                service_date,
-                current,
-            )
-
-            if leg is None:
-                break
-
-            departures.append(leg)
-
-            current = leg["departure_time"] + timedelta(seconds=1)
-
-        if len(departures) >= limit:
+        remaining = limit - len(departures)
+        if remaining <= 0:
             break
+
+        active_service_ids = get_active_service_ids(graph_data, service_date)
+        service_midnight = datetime.combine(service_date, datetime.min.time(), tzinfo=timezone.utc)
+        min_dep_sec = max(0, int((current_time - service_midnight).total_seconds()))
+
+        candidates = query_segment_candidates(
+            graph_data,
+            from_stop_id=from_stop_id,
+            to_stop_id=to_stop_id,
+            route_id=route_id,
+            min_departure_seconds=min_dep_sec,
+            direction_id=direction_id,
+            active_service_ids=active_service_ids,
+            limit=remaining,
+        )
+        for candidate in candidates:
+            leg = _candidate_to_scheduled_leg(candidate, service_date, current_time)
+            if leg is not None:
+                departures.append(leg)
+                if len(departures) >= limit:
+                    break
 
     return departures
 
@@ -1038,17 +907,14 @@ def temporal_shortest_path_by_name(
     return best_result
 
 
-def warmup_schedule_index(graph_data: dict) -> None:
+def warmup_schedule_index(graph_data: dict, gtfs_last_modified: str | None = None) -> None:
     """
-    Pré-construit l'index des horaires GTFS au démarrage du serveur.
-
-    Appeler cette fonction dans le lifespan de l'application pour éviter
-    toute latence lors du premier appel à une route avec correspondances.
+    Pré-construit (ou réutilise) l'index horaire SQLite sur disque au démarrage du serveur.
     """
     import time as _time
-    print("[STARTUP] Pré-construction de l'index des horaires GTFS...")
+    print("[STARTUP] Pré-construction de l'index des horaires GTFS (SQLite)...")
     t0 = _time.perf_counter()
-    index = _build_segment_schedule_index(graph_data)
+    build_disk_schedule_db(graph_data, gtfs_last_modified=gtfs_last_modified)
+    n_rows = count_segments(graph_data)
     elapsed = _time.perf_counter() - t0
-    n_segments = len(index)
-    print(f"[STARTUP] Index horaires prêt : {n_segments} segments en {elapsed:.1f}s")
+    print(f"[STARTUP] Index horaires SQLite prêt : {n_rows} passages en {elapsed:.1f}s")
