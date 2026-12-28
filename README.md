@@ -8,6 +8,12 @@
 
 ---
 
+L’application est accessible sur **[paris-go.yoannseurat.com](https://paris-go.yoannseurat.com/)**.
+
+Le frontend est publié sur GitHub Pages et communique avec une API hébergée séparément sur [Render](render.com/).
+
+---
+
 ### <img src="Version2_Version3/frontend/public/favicon_dark.png" alt="Paris'Go favicon" width="20" /> Lancement de la Version finale (Version 2 & 3)
 
 #### 1. Backend
