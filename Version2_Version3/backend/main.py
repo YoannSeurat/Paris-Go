@@ -105,6 +105,7 @@ _default_cors_origins = [
     "http://127.0.0.1:5173",
     "http://192.168.1.95:5173",
     "https://yoannseurat.github.io",
+    "https://paris-go.yoannseurat.com",
 ]
 _extra_cors_origins = [
     origin.strip().rstrip("/")
