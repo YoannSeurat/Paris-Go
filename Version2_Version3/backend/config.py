@@ -18,6 +18,23 @@ GRAPH_PICKLE = os.path.join(DATA_DIR, "transit_graph.pkl")
 GRAPH_META = os.path.join(DATA_DIR, "transit_graph_meta.json")
 SCHEDULE_DB = os.path.join(DATA_DIR, "schedule.db")
 SCHEDULE_DB_META = os.path.join(DATA_DIR, "schedule_db_meta.json")
+
+DEFAULT_PREBUILT_DATA_URL = (
+    "https://github.com/YoannSeurat/Paris-Go/releases/download/"
+    "gtfs-data-latest/paris-go-data.tar.gz"
+)
+PREBUILT_DATA_URL = os.environ.get("PREBUILT_DATA_URL", DEFAULT_PREBUILT_DATA_URL).strip()
+PREBUILT_BUNDLE_FILES = (
+    "transit_graph.pkl",
+    "transit_graph_meta.json",
+    "schedule.db",
+    "schedule_db_meta.json",
+    "gtfs_meta.json",
+    "routes.csv",
+    "stops.csv",
+    "calendar.csv",
+    "calendar_dates.csv",
+)
 ACCEPTED_ROUTE_TYPES = {1, 2, 12}
 # Pour route_type 2 (train), seuls les RER A–E sont conservés.
 # Les Transiliens (H, J, K, L, N, P, R, U, V) et TER sont exclus.

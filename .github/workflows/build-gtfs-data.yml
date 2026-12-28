@@ -1,0 +1,46 @@
+name: Build prebuilt GTFS data bundle
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Rebuild every Sunday at 03:00 UTC to keep IDFM GTFS schedules fresh
+    - cron: "0 3 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-gtfs-data
+  cancel-in-progress: true
+
+jobs:
+  build-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend dependencies
+        working-directory: Version2_Version3/backend
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Build prebuilt GTFS data bundle
+        working-directory: Version2_Version3/backend
+        run: python build_prebuilt_bundle.py --output paris-go-data.tar.gz
+
+      - name: Publish bundle to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view gtfs-data-latest >/dev/null 2>&1; then
+            gh release upload gtfs-data-latest Version2_Version3/backend/paris-go-data.tar.gz --clobber
+          else
+            gh release create gtfs-data-latest Version2_Version3/backend/paris-go-data.tar.gz \
+              --title "Prebuilt GTFS Data (Latest)" \
+              --notes "Automatically generated Metro + RER A-E graph (transit_graph.pkl) and SQLite schedule index (schedule.db) for low-RAM Render deployment."
+          fi

@@ -56,27 +56,39 @@ import traffic_service
 async def lifespan(app: FastAPI):
     import asyncio
     import concurrent.futures
+    import traceback
 
-    metro_graph, gtfs_last_modified, graph_data = build_metro_graph()
-    app.state.metro_graph = metro_graph
-    app.state.metro_gtfs_last_modified = gtfs_last_modified
-    app.state.graph_data = graph_data
+    app.state.init_status = "initializing"
+    app.state.init_error = None
 
-    # Pré-construire l'index horaire SQLite en arrière-plan puis libérer les
-    # DataFrames pandas lourds (stop_times, trips, transfers) de la RAM.
-    def run_warmup_and_time():
-        warmup_schedule_index(graph_data, gtfs_last_modified=gtfs_last_modified)
-        release_heavy_graph_data(graph_data)
-        elapsed = time.perf_counter() - START_TIME
-        print(f"[STARTUP] Backend entièrement chargé en {elapsed:.2f}s")
+    # Charger GTFS + graphe + index SQLite en arrière-plan pour qu'Uvicorn
+    # ouvre immédiatement le port $PORT (requis par Render).
+    def _initialize_backend():
+        try:
+            metro_graph, gtfs_last_modified, graph_data = build_metro_graph()
+            app.state.metro_graph = metro_graph
+            app.state.metro_gtfs_last_modified = gtfs_last_modified
+            app.state.graph_data = graph_data
 
-    loop = asyncio.get_event_loop()
+            warmup_schedule_index(graph_data, gtfs_last_modified=gtfs_last_modified)
+            release_heavy_graph_data(graph_data)
+            app.state.init_status = "ready"
+            elapsed = time.perf_counter() - START_TIME
+            print(f"[STARTUP] Backend entièrement chargé en {elapsed:.2f}s", flush=True)
+        except Exception as exc:
+            app.state.init_status = "error"
+            app.state.init_error = str(exc)
+            print(f"[STARTUP] Erreur lors de l'initialisation : {exc}", flush=True)
+            traceback.print_exc()
+
+    loop = asyncio.get_running_loop()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    loop.run_in_executor(executor, run_warmup_and_time)
+    loop.run_in_executor(executor, _initialize_backend)
 
     yield
 
     # Nettoyage optionnel au shutdown
+    executor.shutdown(wait=False)
     prim_cache.clear()
 
 
@@ -125,6 +137,16 @@ def _parse_departure_time(departure_time: str | None) -> datetime:
 # ---------------------------------------------------------------------------
 # Endpoints existants (inchangés en signature)
 # ---------------------------------------------------------------------------
+
+@app.get("/")
+@app.get("/health")
+def health_check():
+    return {
+        "status": getattr(app.state, "init_status", "initializing"),
+        "graph_ready": getattr(app.state, "metro_graph", None) is not None,
+        "error": getattr(app.state, "init_error", None),
+    }
+
 
 @app.get(
     "/api/stations",
