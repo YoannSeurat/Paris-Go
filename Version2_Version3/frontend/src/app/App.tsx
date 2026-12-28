@@ -14,7 +14,7 @@ import { createRoot } from "react-dom/client";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8000").trim().replace(/\/+$/, "");
 const REFRESH_INTERVAL_MS = 30_000;
 
 // ─── Line colors (RATP / SNCF official) ──────────────────────────────────────

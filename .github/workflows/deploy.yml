@@ -35,8 +35,14 @@ jobs:
       - name: Build frontend
         working-directory: Version2_Version3/frontend
         env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
-        run: npm run build
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || secrets.VITE_API_BASE_URL }}
+        run: |
+          if [ -z "$VITE_API_BASE_URL" ]; then
+            echo "::warning::VITE_API_BASE_URL is empty! Set it in GitHub Settings -> Secrets and variables -> Actions (Variables or Secrets). Falling back to http://localhost:8000."
+          else
+            echo "Building frontend with VITE_API_BASE_URL=$VITE_API_BASE_URL"
+          fi
+          npm run build
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

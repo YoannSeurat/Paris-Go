@@ -98,9 +98,23 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Paris Go", lifespan=lifespan)
 
+import os
+
+_default_cors_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://192.168.1.95:5173",
+    "https://yoannseurat.github.io",
+]
+_extra_cors_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.environ.get("CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://192.168.1.95:5173"],
+    allow_origins=list(dict.fromkeys(_default_cors_origins + _extra_cors_origins)),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
