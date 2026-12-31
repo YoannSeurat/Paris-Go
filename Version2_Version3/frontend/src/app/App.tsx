@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { createPortal } from "react-dom";
 import { useIsMobile } from "./components/ui/use-mobile";
 import {
   Search, Navigation2, Clock, Leaf, AlertCircle,
@@ -6,7 +7,8 @@ import {
   Loader2, ChevronDown, ChevronUp, Network, Map as MapIcon,
   X, Info, Train, Sun, Moon,
   AlertTriangle, CheckCircle2,
-  ChevronLeft, ChevronRight, Accessibility
+  ChevronLeft, ChevronRight, Accessibility,
+  LocateFixed, MapPin, History
 } from "lucide-react";
 import { renderToStaticMarkup } from "react-dom/server";
 import L from "leaflet";
@@ -698,6 +700,72 @@ const api = {
 };
 
 
+// ─── Recent searches & Mobile viewport helpers ────────────────────────────────
+
+const RECENT_SEARCHES_KEY = "parisgo_recent_searches";
+const POPULAR_STATION_NAMES = [
+  "Châtelet",
+  "Gare du Nord",
+  "Gare de Lyon",
+  "Saint-Lazare",
+  "Montparnasse-Bienvenüe",
+  "République",
+  "Nation",
+  "Bastille",
+];
+
+function getRecentSearches(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string").slice(0, 5) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentSearch(label: string) {
+  const trimmed = label.trim();
+  if (!trimmed) return;
+  try {
+    const prev = getRecentSearches().filter(item => item.toLowerCase() !== trimmed.toLowerCase());
+    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify([trimmed, ...prev].slice(0, 5)));
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
+
+// Tracks the visible viewport height & top offset when mobile virtual keyboard opens
+function useVisualViewport(active: boolean) {
+  const [vv, setVv] = useState<{ height: number; offsetTop: number } | null>(null);
+
+  useEffect(() => {
+    if (!active || typeof window === "undefined") {
+      setVv(null);
+      return;
+    }
+    const visualViewport = window.visualViewport;
+    if (!visualViewport) return;
+
+    const update = () => {
+      setVv({
+        height: Math.round(visualViewport.height),
+        offsetTop: Math.round(visualViewport.offsetTop),
+      });
+    };
+    update();
+    visualViewport.addEventListener("resize", update);
+    visualViewport.addEventListener("scroll", update);
+    return () => {
+      visualViewport.removeEventListener("resize", update);
+      visualViewport.removeEventListener("scroll", update);
+    };
+  }, [active]);
+
+  return vv;
+}
+
 // ─── Formatting helpers ───────────────────────────────────────────────────────
 
 function fmtMin(m: number) { return m < 60 ? `${m} min` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}`; }
@@ -889,9 +957,9 @@ function StationPopupContent({
             onSetDeparture?.(station.name);
             map?.closePopup();
           }}
-          className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-green-500/20 bg-green-500/10 hover:bg-green-500/20 text-green-700 dark:text-green-400 transition-all font-semibold active:scale-95 cursor-pointer"
+          className="flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 py-2.5 md:py-2 px-3 rounded-xl md:rounded-lg border border-green-500/25 bg-green-500/10 hover:bg-green-500/20 text-green-700 dark:text-green-400 transition-all font-semibold active:scale-95 cursor-pointer"
         >
-          <Navigation2 className="w-3.5 h-3.5 rotate-45 text-green-500" />
+          <Navigation2 className="w-4 h-4 md:w-3.5 md:h-3.5 rotate-45 text-green-500" />
           <span>Départ</span>
         </button>
         <button
@@ -899,9 +967,9 @@ function StationPopupContent({
             onSetArrival?.(station.name);
             map?.closePopup();
           }}
-          className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-red-500/20 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 transition-all font-semibold active:scale-95 cursor-pointer"
+          className="flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 py-2.5 md:py-2 px-3 rounded-xl md:rounded-lg border border-red-500/25 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 transition-all font-semibold active:scale-95 cursor-pointer"
         >
-          <MapIcon className="w-3.5 h-3.5 text-red-500" />
+          <MapIcon className="w-4 h-4 md:w-3.5 md:h-3.5 text-red-500" />
           <span>Arrivée</span>
         </button>
       </div>
@@ -986,6 +1054,7 @@ interface MapProps {
   onFocusedStationClear?: () => void;
   onSetDeparture?: (name: string) => void;
   onSetArrival?: (name: string) => void;
+  onMapBackgroundClick?: () => void;
   trafficReports?: TrafficReport[];
 }
 
@@ -1001,6 +1070,7 @@ function CustomMap({
   onFocusedStationClear,
   onSetDeparture,
   onSetArrival,
+  onMapBackgroundClick,
   trafficReports = [],
 }: MapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1046,7 +1116,9 @@ function CustomMap({
           map={map}
         />
       );
-      L.popup({ className: "custom-leaflet-popup", minWidth: 380, maxWidth: 380, offset: [0, -4] })
+      const popupMaxW = isMobile ? Math.min(340, window.innerWidth - 28) : 380;
+      const popupMinW = isMobile ? Math.min(260, popupMaxW) : 340;
+      L.popup({ className: "custom-leaflet-popup", minWidth: popupMinW, maxWidth: popupMaxW, offset: [0, -4] })
         .setLatLng([lat, lon])
         .setContent(popupDiv)
         .openOn(map);
@@ -1070,11 +1142,16 @@ function CustomMap({
     const handleZoom = () => {
       setCurrentZoom(map.getZoom());
     };
+    const handleMapClick = () => {
+      onMapBackgroundClick?.();
+    };
     map.on("zoomend", handleZoom);
+    map.on("click", handleMapClick);
     return () => {
       map.off("zoomend", handleZoom);
+      map.off("click", handleMapClick);
     };
-  }, [mapReady]);
+  }, [mapReady, onMapBackgroundClick]);
 
   const stationById = useMemo(
     () => Object.fromEntries(rawStations.filter(s => s && s.id).map(s => [s.id, s])),
@@ -1504,7 +1581,9 @@ function CustomMap({
       );
       (map as any).activePopupStationName = focusedStation.name;
 
-      L.popup({ className: "custom-leaflet-popup", minWidth: 380, maxWidth: 380, offset: [0, -4] })
+      const popupMaxW = isMobile ? Math.min(340, window.innerWidth - 28) : 380;
+      const popupMinW = isMobile ? Math.min(260, popupMaxW) : 340;
+      L.popup({ className: "custom-leaflet-popup", minWidth: popupMinW, maxWidth: popupMaxW, offset: [0, -4] })
         .setLatLng([focusedStation.lat, focusedStation.lon])
         .setContent(popupDiv)
         .openOn(map);
@@ -1554,22 +1633,64 @@ function LineBadge({ line, size = "sm" }: { line: string; size?: "sm" | "md" | "
 
 // ─── MapStationSearch ──────────────────────────────────────────────────────────
 
-function MapStationSearch({ stations, onSelect }: { stations: Station[]; onSelect: (s: Station) => void }) {
+function MapStationSearch({ stations, onSelect, inlineMobile = false }: {
+  stations: Station[];
+  onSelect: (s: Station) => void;
+  inlineMobile?: boolean;
+}) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const portalInputRef = useRef<HTMLInputElement>(null);
+  const isMobile = useIsMobile();
+  const isMobileFullscreen = isMobile && open;
+  const vv = useVisualViewport(isMobileFullscreen);
+
+  const uniqueStations = useMemo(() => {
+    const byName = new Map<string, Station>();
+    for (const s of stations) {
+      const existing = byName.get(s.name);
+      if (existing) {
+        const mergedLines = Array.from(new Set([...(existing.lines || []), ...(s.lines || [])]));
+        byName.set(s.name, {
+          ...existing,
+          lines: mergedLines,
+          wheelchair_boarding: existing.wheelchair_boarding === 1 || s.wheelchair_boarding === 1 ? 1 : 0,
+        });
+      } else {
+        byName.set(s.name, { ...s, lines: [...(s.lines || [])] });
+      }
+    }
+    return Array.from(byName.values());
+  }, [stations]);
+
+  const popularStations = useMemo(() => {
+    const byName = new Map(uniqueStations.map(s => [s.name.toLowerCase(), s]));
+    return POPULAR_STATION_NAMES
+      .map(name => byName.get(name.toLowerCase()))
+      .filter((s): s is Station => Boolean(s))
+      .slice(0, 6);
+  }, [uniqueStations]);
 
   const matches = useMemo(() => {
     if (!query.trim()) return [];
-    return stations
+    return uniqueStations
       .map(s => ({ station: s, score: getSearchScore(s, query) }))
       .filter(x => x.score > 0)
       .sort((a, b) => b.score - a.score)
       .map(x => x.station)
-      .slice(0, 5);
-  }, [stations, query]);
+      .slice(0, 7);
+  }, [uniqueStations, query]);
 
   useEffect(() => {
+    if (isMobileFullscreen) {
+      const id = requestAnimationFrame(() => portalInputRef.current?.focus());
+      return () => cancelAnimationFrame(id);
+    }
+  }, [isMobileFullscreen]);
+
+  useEffect(() => {
+    if (isMobileFullscreen) return;
     const handler = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
         setOpen(false);
@@ -1577,67 +1698,181 @@ function MapStationSearch({ stations, onSelect }: { stations: Station[]; onSelec
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
-  }, []);
+  }, [isMobileFullscreen]);
 
-  const isMobile = useIsMobile();
-  const isMobileFullscreen = isMobile && open;
+  const handleSelectStation = (s: Station) => {
+    onSelect(s);
+    setQuery(s.name);
+    setOpen(false);
+  };
+
+  const mobilePortal = isMobileFullscreen && typeof document !== "undefined"
+    ? createPortal(
+      <div
+        className="fixed left-0 right-0 z-[3000] bg-white dark:bg-[#12151e] flex flex-col"
+        style={{
+          top: vv ? `${vv.offsetTop}px` : 0,
+          height: vv ? `${vv.height}px` : "100dvh",
+        }}
+      >
+        <div className="safe-top px-3 pb-3 border-b border-slate-200/80 dark:border-white/10 shrink-0 bg-white dark:bg-[#12151e]">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setOpen(false)}
+              className="w-11 h-11 flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 active:scale-95 transition-all shrink-0"
+              type="button"
+              aria-label="Fermer la recherche"
+            >
+              <ChevronLeft className="w-6 h-6" />
+            </button>
+            <div className="flex items-center gap-2 bg-slate-100 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 focus-within:border-blue-500/60 rounded-xl px-3.5 h-12 flex-1">
+              <Search className="w-4 h-4 text-slate-500 shrink-0" />
+              <input
+                ref={portalInputRef}
+                value={query}
+                onChange={e => setQuery(e.target.value)}
+                placeholder="Rechercher une station sur la carte…"
+                enterKeyHint="search"
+                autoComplete="off"
+                autoCorrect="off"
+                className="bg-transparent outline-none text-base text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 w-full"
+              />
+              {query && (
+                <button
+                  onClick={() => { setQuery(""); portalInputRef.current?.focus(); }}
+                  type="button"
+                  aria-label="Effacer"
+                  className="w-9 h-9 -mr-1.5 flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-white shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto overscroll-contain px-2 py-2 divide-y divide-slate-100 dark:divide-white/5">
+          {!query.trim() ? (
+            popularStations.length > 0 && (
+              <div>
+                <div className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Stations principales
+                </div>
+                {popularStations.map(s => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => handleSelectStation(s)}
+                    className="w-full min-h-[52px] text-left px-3 py-2.5 rounded-xl active:bg-slate-100 dark:active:bg-white/10 transition-colors flex items-center justify-between gap-2"
+                  >
+                    <span className="font-medium text-sm text-slate-900 dark:text-white flex items-center gap-2 truncate">
+                      <Train className="w-4 h-4 text-slate-400 shrink-0" />
+                      <span className="truncate">{s.name}</span>
+                      {s.wheelchair_boarding === 1 && (
+                        <Accessibility className="w-3.5 h-3.5 text-blue-500 dark:text-sky-400 shrink-0" />
+                      )}
+                    </span>
+                    <div className="flex gap-1 shrink-0">
+                      {s.lines?.slice(0, 4).map(l => <LineBadge key={l} line={l} size="sm" />)}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )
+          ) : matches.length > 0 ? (
+            matches.map(s => (
+              <button
+                key={s.id}
+                type="button"
+                onClick={() => handleSelectStation(s)}
+                className="w-full min-h-[52px] text-left px-3 py-2.5 active:bg-slate-100 dark:active:bg-white/10 transition-colors flex items-center justify-between gap-2"
+              >
+                <span className="font-medium text-sm text-slate-900 dark:text-white flex items-center gap-2 truncate">
+                  <Train className="w-4 h-4 text-blue-500 shrink-0" />
+                  <span className="truncate">{s.name}</span>
+                  {s.wheelchair_boarding === 1 && (
+                    <Accessibility className="w-3.5 h-3.5 text-blue-500 dark:text-sky-400 shrink-0" />
+                  )}
+                </span>
+                <div className="flex gap-1 shrink-0">
+                  {s.lines?.slice(0, 4).map(l => <LineBadge key={l} line={l} size="sm" />)}
+                </div>
+              </button>
+            ))
+          ) : (
+            <div className="py-12 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
+              Aucune station trouvée pour « {query} »
+            </div>
+          )}
+        </div>
+      </div>,
+      document.body
+    )
+    : null;
 
   return (
-    <div ref={ref} className={isMobileFullscreen ? "fixed inset-0 z-[2500] bg-white dark:bg-[#12151e] flex flex-col p-4" : "absolute top-20 md:top-4 left-1/2 -translate-x-1/2 w-[90vw] md:w-96 z-[1000] pointer-events-auto"}>
-      <div className={isMobileFullscreen ? "flex items-center gap-2 w-full shrink-0" : ""}>
-        {isMobileFullscreen && (
-          <button
-            onClick={() => setOpen(false)}
-            className="p-2 -ml-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white transition-colors"
-            type="button"
-          >
-            <ChevronLeft className="w-6 h-6" />
-          </button>
-        )}
-        <div className="flex items-center gap-2 bg-white/95 dark:bg-[#12151e]/95 shadow-lg border border-slate-200/80 dark:border-white/10 rounded-xl px-4 py-[18px] md:px-3 md:py-2.5 backdrop-blur-md w-full">
+    <>
+      <div
+        ref={ref}
+        className={
+          inlineMobile
+            ? "flex-1 min-w-0 md:flex-none md:absolute md:top-4 md:left-1/2 md:-translate-x-1/2 md:w-96 z-[1000] pointer-events-auto"
+            : "absolute top-4 left-1/2 -translate-x-1/2 w-[90vw] md:w-96 z-[1000] pointer-events-auto"
+        }
+      >
+        <div
+          onClick={() => { if (isMobile) setOpen(true); }}
+          className="flex items-center gap-2 bg-white/95 dark:bg-[#12151e]/95 shadow-lg border border-slate-200/80 dark:border-white/10 rounded-xl px-3.5 h-11 md:h-auto md:px-3 md:py-2.5 backdrop-blur-md w-full cursor-text"
+        >
           <Search className="w-4 h-4 text-slate-500 shrink-0" />
           <input
             value={query}
+            readOnly={isMobile}
             onChange={e => { setQuery(e.target.value); setOpen(true); }}
             onFocus={() => setOpen(true)}
-            placeholder="Rechercher une station sur la carte..."
-            className="bg-transparent outline-none text-base md:text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full"
+            placeholder={isMobile ? "Explorer une station…" : "Rechercher une station sur la carte..."}
+            className="bg-transparent outline-none text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 w-full truncate"
           />
           {query && (
-            <button onClick={() => { setQuery(""); setOpen(false); }} className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 shrink-0">
+            <button
+              type="button"
+              onClick={e => { e.stopPropagation(); setQuery(""); setOpen(false); }}
+              aria-label="Effacer"
+              className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 shrink-0 p-1"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
+        {!isMobile && open && matches.length > 0 && (
+          <div className="absolute top-full left-0 right-0 mt-1 bg-white/95 dark:bg-[#12151e]/95 border border-slate-200/80 dark:border-white/10 rounded-xl shadow-xl max-h-60 overflow-y-auto z-[1001] divide-y divide-slate-100 dark:divide-white/5 backdrop-blur-md">
+            {matches.map(s => (
+              <button
+                key={s.id}
+                onMouseDown={e => {
+                  e.preventDefault();
+                  handleSelectStation(s);
+                }}
+                className="w-full text-left px-4 py-2.5 text-sm hover:bg-slate-50 dark:hover:bg-white/5 transition-colors flex items-center justify-between cursor-pointer"
+              >
+                <span className="font-medium text-slate-900 dark:text-white flex items-center gap-1.5">
+                  {s.name}
+                  {s.wheelchair_boarding === 1 && (
+                    <Accessibility className="w-3.5 h-3.5 text-blue-500 dark:text-sky-400 shrink-0" />
+                  )}
+                </span>
+                <div className="flex gap-1 shrink-0">
+                  {s.lines?.slice(0, 4).map(l => (
+                    <LineBadge key={l} line={l} size="sm" />
+                  ))}
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
-      {open && matches.length > 0 && (
-        <div className={isMobileFullscreen ? "flex-1 overflow-y-auto bg-transparent border-0 rounded-none shadow-none mt-3 pb-6 divide-y divide-slate-100 dark:divide-white/5" : "absolute top-full left-0 right-0 mt-1 bg-white/95 dark:bg-[#12151e]/95 border border-slate-200/80 dark:border-white/10 rounded-xl shadow-xl max-h-60 overflow-y-auto z-[1001] divide-y divide-slate-100 dark:divide-white/5 backdrop-blur-md"}>
-          {matches.map(s => (
-            <button
-              key={s.id}
-              onClick={() => {
-                onSelect(s);
-                setQuery(s.name);
-                setOpen(false);
-              }}
-              className="w-full text-left px-4 py-2.5 text-xs md:text-sm hover:bg-slate-50 dark:hover:bg-white/5 transition-colors flex items-center justify-between cursor-pointer"
-            >
-              <span className="font-medium text-slate-900 dark:text-white flex items-center gap-1.5">
-                {s.name}
-                {s.wheelchair_boarding === 1 && (
-                  <Accessibility className="w-3.5 h-3.5 text-blue-500 dark:text-sky-400 shrink-0" />
-                )}
-              </span>
-              <div className="flex gap-1 shrink-0">
-                {s.lines?.map(l => (
-                  <LineBadge key={l} line={l} size="sm" />
-                ))}
-              </div>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+      {mobilePortal}
+    </>
   );
 }
 
@@ -1666,38 +1901,86 @@ function getSearchScore(station: Station, query: string): number {
 
 // ─── SmartInput ───────────────────────────────────────────────────────────────
 // Accepte à la fois les noms de stations (autocomplétion) et les adresses libres.
-function SmartInput({ value, onChange, placeholder, stations, icon }: {
+function SmartInput({ value, onChange, placeholder, stations, icon, label }: {
   value: string;
   onChange: (v: string) => void;
   placeholder: string;
   stations: Station[];
   icon: React.ReactNode;
+  label?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState(value);
+  const [recentSearches, setRecentSearches] = useState<string[]>([]);
   const ref = useRef<HTMLDivElement>(null);
+  const portalInputRef = useRef<HTMLInputElement>(null);
 
   // States pour l'autocomplétion d'adresses
   const [addressMatches, setAddressMatches] = useState<any[]>([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
   const [geolocating, setGeolocating] = useState(false);
 
+  const isMobile = useIsMobile();
+  const isMobileFullscreen = isMobile && open;
+  const vv = useVisualViewport(isMobileFullscreen);
+
   useEffect(() => { setQuery(value); }, [value]);
+
+  useEffect(() => {
+    if (open) {
+      setRecentSearches(getRecentSearches());
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (isMobileFullscreen) {
+      const id = requestAnimationFrame(() => portalInputRef.current?.focus());
+      return () => cancelAnimationFrame(id);
+    }
+  }, [isMobileFullscreen]);
+
+  // Deduplicate by station name so each station appears once with all its lines
+  const uniqueStations = useMemo(() => {
+    const byName = new Map<string, Station>();
+    for (const s of stations) {
+      const existing = byName.get(s.name);
+      if (existing) {
+        const mergedLines = Array.from(new Set([...(existing.lines || []), ...(s.lines || [])]));
+        byName.set(s.name, {
+          ...existing,
+          lines: mergedLines,
+          wheelchair_boarding: existing.wheelchair_boarding === 1 || s.wheelchair_boarding === 1 ? 1 : 0,
+        });
+      } else {
+        byName.set(s.name, { ...s, lines: [...(s.lines || [])] });
+      }
+    }
+    return Array.from(byName.values());
+  }, [stations]);
+
+  const popularStations = useMemo(() => {
+    const byName = new Map(uniqueStations.map(s => [s.name.toLowerCase(), s]));
+    return POPULAR_STATION_NAMES
+      .map(name => byName.get(name.toLowerCase()))
+      .filter((s): s is Station => Boolean(s))
+      .slice(0, 6);
+  }, [uniqueStations]);
 
   const stationMatches = useMemo(() => {
     if (!query.trim()) return [];
-    return stations
+    return uniqueStations
       .map(s => ({ station: s, score: getSearchScore(s, query) }))
       .filter(x => x.score > 0)
       .sort((a, b) => b.score - a.score)
       .map(x => x.station)
-      .slice(0, 5);
-  }, [stations, query]);
+      .slice(0, 6);
+  }, [uniqueStations, query]);
 
   // Hook d'autocomplétion des adresses avec debounce
   useEffect(() => {
     if (!query.trim() || query.length < 3) {
       setAddressMatches([]);
+      setLoadingSuggestions(false);
       return;
     }
 
@@ -1711,10 +1994,17 @@ function SmartInput({ value, onChange, placeholder, stations, icon }: {
       } finally {
         setLoadingSuggestions(false);
       }
-    }, 300); // 300ms debounce
+    }, 250);
 
     return () => clearTimeout(delayDebounceFn);
   }, [query]);
+
+  const commitSelection = useCallback((selectedValue: string) => {
+    setQuery(selectedValue);
+    onChange(selectedValue);
+    saveRecentSearch(selectedValue);
+    setOpen(false);
+  }, [onChange]);
 
   const geolocalize = async () => {
     if (!navigator.geolocation) {
@@ -1728,8 +2018,7 @@ function SmartInput({ value, onChange, placeholder, stations, icon }: {
           const { latitude, longitude } = position.coords;
           const res = await api.reverseGeocode(latitude, longitude);
           if (res && res.label) {
-            setQuery(res.label);
-            onChange(res.label);
+            commitSelection(res.label);
           }
         } catch (err) {
           console.error("Erreur de géocodage inverse :", err);
@@ -1748,120 +2037,368 @@ function SmartInput({ value, onChange, placeholder, stations, icon }: {
   };
 
   useEffect(() => {
+    if (isMobileFullscreen) return;
     const handler = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
-  }, []);
+  }, [isMobileFullscreen]);
 
-  const clear = () => { setQuery(""); onChange(""); setOpen(false); setAddressMatches([]); };
+  const clear = () => { setQuery(""); onChange(""); setAddressMatches([]); };
 
-  const isMobile = useIsMobile();
-  const isMobileFullscreen = isMobile && open;
+  const hasQuery = query.trim().length > 0;
+  const hasAnyMatches = stationMatches.length > 0 || addressMatches.length > 0;
+
+  // Fullscreen portal on mobile: escapes bottom-sheet transform & overflow-hidden,
+  // and tracks visualViewport so suggestions stay visible above the virtual keyboard.
+  const mobilePortal = isMobileFullscreen && typeof document !== "undefined"
+    ? createPortal(
+      <div
+        className="fixed left-0 right-0 z-[3000] bg-white dark:bg-[#12151e] flex flex-col"
+        style={{
+          top: vv ? `${vv.offsetTop}px` : 0,
+          height: vv ? `${vv.height}px` : "100dvh",
+        }}
+      >
+        {/* Pinned Search Header */}
+        <div className="safe-top px-3 pb-3 border-b border-slate-200/80 dark:border-white/10 shrink-0 bg-white dark:bg-[#12151e]">
+          {label && (
+            <div className="flex items-center justify-between px-1 pb-2">
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-2">
+                {icon}
+                {label}
+              </span>
+              {hasQuery && (
+                <button
+                  type="button"
+                  onClick={() => { onChange(query.trim()); setOpen(false); }}
+                  className="text-xs font-semibold text-blue-600 dark:text-blue-400 px-2 py-1"
+                >
+                  Valider
+                </button>
+              )}
+            </div>
+          )}
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setOpen(false)}
+              className="w-11 h-11 flex items-center justify-center rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/10 active:scale-95 transition-all shrink-0"
+              type="button"
+              aria-label="Retour"
+            >
+              <ChevronLeft className="w-6 h-6" />
+            </button>
+            <div className="flex items-center gap-2 bg-slate-100 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 focus-within:border-blue-500/60 rounded-xl px-3.5 h-12 flex-1">
+              <span className="shrink-0">{icon}</span>
+              <input
+                ref={portalInputRef}
+                value={query}
+                onChange={e => { setQuery(e.target.value); onChange(e.target.value); }}
+                onKeyDown={e => {
+                  if (e.key === "Enter" && query.trim()) {
+                    e.preventDefault();
+                    if (stationMatches.length > 0) commitSelection(stationMatches[0].name);
+                    else if (addressMatches.length > 0) commitSelection(addressMatches[0].label);
+                    else setOpen(false);
+                  }
+                }}
+                placeholder={placeholder}
+                enterKeyHint="search"
+                autoComplete="off"
+                autoCorrect="off"
+                className="bg-transparent outline-none text-base text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 w-full"
+              />
+              {loadingSuggestions ? (
+                <Loader2 className="w-4 h-4 text-blue-500 animate-spin shrink-0" />
+              ) : query ? (
+                <button
+                  onClick={() => { clear(); portalInputRef.current?.focus(); }}
+                  type="button"
+                  aria-label="Effacer"
+                  className="w-9 h-9 -mr-1.5 flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-white shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        {/* Scrollable Suggestions Body */}
+        <div className="flex-1 overflow-y-auto overscroll-contain pb-6">
+          {/* Quick action: Current location */}
+          <button
+            type="button"
+            onClick={geolocalize}
+            disabled={geolocating}
+            className="w-full min-h-[54px] flex items-center gap-3 px-4 py-3 text-left border-b border-slate-100 dark:border-white/5 active:bg-slate-100 dark:active:bg-white/5 transition-colors"
+          >
+            <div className="w-9 h-9 rounded-full bg-blue-500/10 dark:bg-blue-400/15 flex items-center justify-center shrink-0">
+              {geolocating ? (
+                <Loader2 className="w-4 h-4 text-blue-600 dark:text-blue-400 animate-spin" />
+              ) : (
+                <LocateFixed className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              )}
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="text-sm font-semibold text-blue-600 dark:text-blue-400">
+                {geolocating ? "Localisation en cours…" : "Utiliser ma position actuelle"}
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                GPS automatique
+              </div>
+            </div>
+          </button>
+
+          {!hasQuery ? (
+            <>
+              {/* Recent searches */}
+              {recentSearches.length > 0 && (
+                <div className="pt-2">
+                  <div className="px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5" />
+                    <span>Récents</span>
+                  </div>
+                  <div className="divide-y divide-slate-100 dark:divide-white/5">
+                    {recentSearches.map(item => (
+                      <button
+                        key={item}
+                        type="button"
+                        onClick={() => commitSelection(item)}
+                        className="w-full min-h-[48px] flex items-center gap-3 px-4 py-2.5 text-left active:bg-slate-100 dark:active:bg-white/5 transition-colors"
+                      >
+                        <Clock className="w-4 h-4 text-slate-400 shrink-0" />
+                        <span className="text-sm font-medium text-slate-800 dark:text-slate-200 truncate">{item}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Popular Paris stations */}
+              {popularStations.length > 0 && (
+                <div className="pt-2">
+                  <div className="px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <Train className="w-3.5 h-3.5" />
+                    <span>Stations principales</span>
+                  </div>
+                  <div className="divide-y divide-slate-100 dark:divide-white/5">
+                    {popularStations.map(s => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => commitSelection(s.name)}
+                        className="w-full min-h-[50px] flex items-center gap-3 px-4 py-2.5 text-left active:bg-slate-100 dark:active:bg-white/5 transition-colors"
+                      >
+                        <Train className="w-4 h-4 text-slate-400 shrink-0" />
+                        <span className="flex-1 text-sm font-medium text-slate-800 dark:text-slate-200 truncate flex items-center gap-1.5">
+                          <span className="truncate">{s.name}</span>
+                          {s.wheelchair_boarding === 1 && <Accessibility className="w-3.5 h-3.5 text-blue-500 dark:text-sky-400 shrink-0" />}
+                        </span>
+                        <div className="flex gap-1 shrink-0">
+                          {s.lines?.slice(0, 4).map(l => <LineBadge key={l} line={l} size="sm" />)}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {/* Matching Stations */}
+              {stationMatches.length > 0 && (
+                <div>
+                  <div className="bg-slate-50 dark:bg-white/[0.03] px-4 py-2 text-[11px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-100 dark:border-white/5">
+                    <Train className="w-3.5 h-3.5 shrink-0" />
+                    <span>Stations de Métro &amp; RER</span>
+                  </div>
+                  <div className="divide-y divide-slate-100 dark:divide-white/5">
+                    {stationMatches.map(s => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => commitSelection(s.name)}
+                        className="w-full min-h-[52px] flex items-center gap-3 px-4 py-3 text-left active:bg-slate-100 dark:active:bg-white/10 transition-colors"
+                      >
+                        <Train className="w-4 h-4 text-blue-500 shrink-0" />
+                        <span className="flex-1 text-sm font-medium text-slate-900 dark:text-white truncate flex items-center gap-1.5">
+                          <span className="truncate">{s.name}</span>
+                          {s.wheelchair_boarding === 1 && <Accessibility className="w-3.5 h-3.5 text-blue-500 dark:text-sky-400 shrink-0" />}
+                        </span>
+                        <div className="flex gap-1 shrink-0">
+                          {s.lines?.slice(0, 4).map(l => <LineBadge key={l} line={l} size="sm" />)}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Matching Addresses */}
+              {addressMatches.length > 0 && (
+                <div>
+                  <div className="bg-slate-50 dark:bg-white/[0.03] px-4 py-2 text-[11px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-y border-slate-100 dark:border-white/5">
+                    <MapPin className="w-3.5 h-3.5 shrink-0" />
+                    <span>Adresses &amp; Lieux</span>
+                  </div>
+                  <div className="divide-y divide-slate-100 dark:divide-white/5">
+                    {addressMatches.map((addr, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => commitSelection(addr.label)}
+                        className="w-full min-h-[54px] flex items-center gap-3 px-4 py-3 text-left active:bg-slate-100 dark:active:bg-white/10 transition-colors"
+                      >
+                        <MapPin className="w-4 h-4 text-rose-500 shrink-0" />
+                        <div className="flex-1 min-w-0">
+                          <div className="text-sm font-medium text-slate-900 dark:text-white truncate">{addr.label}</div>
+                          {addr.postcode && addr.city && (
+                            <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                              {addr.postcode} {addr.city}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Loading state when typing an address */}
+              {loadingSuggestions && !hasAnyMatches && (
+                <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-500 dark:text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
+                  <span>Recherche de suggestions…</span>
+                </div>
+              )}
+
+              {/* Empty state */}
+              {!loadingSuggestions && !hasAnyMatches && (
+                <div className="py-10 px-6 text-center space-y-1.5">
+                  <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                    Aucun résultat pour « {query} »
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Essayez un nom de station (ex. Châtelet) ou une adresse complète à Paris.
+                  </p>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>,
+      document.body
+    )
+    : null;
 
   return (
-    <div ref={ref} className={isMobileFullscreen ? "fixed inset-0 z-[2500] bg-white dark:bg-[#12151e] flex flex-col p-4" : "relative"}>
-      <div className={isMobileFullscreen ? "flex items-center gap-2 w-full shrink-0" : ""}>
-        {isMobileFullscreen && (
-          <button
-            onClick={() => setOpen(false)}
-            className="p-2 -ml-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white transition-colors"
-            type="button"
-          >
-            <ChevronLeft className="w-6 h-6" />
-          </button>
-        )}
-        <div className="flex items-center gap-2 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-xl md:rounded-lg px-4 py-[18px] md:px-3 md:py-2.5 focus-within:border-blue-500/50 transition-colors w-full">
+    <>
+      <div ref={ref} className="relative">
+        <div
+          onClick={() => { if (isMobile) setOpen(true); }}
+          className="flex items-center gap-2.5 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-xl md:rounded-lg px-3.5 min-h-[48px] md:min-h-0 md:px-3 md:py-2.5 focus-within:border-blue-500/50 transition-colors w-full cursor-text"
+        >
           <span className="shrink-0">{icon}</span>
           <input
             value={query}
+            readOnly={isMobile}
             onChange={e => { setQuery(e.target.value); onChange(e.target.value); setOpen(true); }}
             onFocus={() => setOpen(true)}
             placeholder={placeholder}
-            className="bg-transparent outline-none text-base md:text-sm text-slate-900 dark:text-white placeholder:text-slate-600 dark:placeholder:text-slate-500 w-full py-0.5"
+            enterKeyHint="search"
+            className="bg-transparent outline-none text-base md:text-sm text-slate-900 dark:text-white placeholder:text-slate-500 dark:placeholder:text-slate-400 w-full py-1 md:py-0.5 truncate"
           />
           <button
-            onClick={geolocalize}
+            onClick={e => { e.stopPropagation(); geolocalize(); }}
             type="button"
             title="Utiliser ma position actuelle"
-            className="text-slate-500 hover:text-blue-500 transition-colors shrink-0 p-0.5 rounded hover:bg-slate-100 dark:hover:bg-white/5 mr-1"
+            aria-label="Utiliser ma position actuelle"
+            className="text-slate-500 hover:text-blue-500 transition-colors shrink-0 w-9 h-9 md:w-auto md:h-auto flex items-center justify-center md:p-0.5 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5"
           >
             {geolocating ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <Loader2 className="w-4 h-4 md:w-3.5 md:h-3.5 animate-spin" />
             ) : (
-              <Navigation2 className="w-3.5 h-3.5 rotate-45" />
+              <LocateFixed className="w-4 h-4 md:w-3.5 md:h-3.5" />
             )}
           </button>
-          {loadingSuggestions ? (
+          {!isMobile && loadingSuggestions ? (
             <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin shrink-0" />
           ) : query ? (
-            <button onClick={clear} className="text-slate-500 hover:text-slate-300 transition-colors shrink-0">
-              <X className="w-3.5 h-3.5" />
+            <button
+              onClick={e => { e.stopPropagation(); clear(); }}
+              type="button"
+              aria-label="Effacer"
+              className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 transition-colors shrink-0 w-8 h-8 md:w-auto md:h-auto flex items-center justify-center"
+            >
+              <X className="w-4 h-4 md:w-3.5 md:h-3.5" />
             </button>
           ) : null}
         </div>
+
+        {/* Desktop inline dropdown */}
+        {!isMobile && open && (stationMatches.length > 0 || addressMatches.length > 0) && (
+          <div className="absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden max-h-80 overflow-y-auto">
+            {/* Section Stations */}
+            {stationMatches.length > 0 && (
+              <div>
+                <div className="bg-slate-100/60 dark:bg-white/3 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-200/50 dark:border-white/5">
+                  <Train className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>Stations de Métro</span>
+                </div>
+                {stationMatches.map(s => (
+                  <button key={s.id}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
+                    onMouseDown={e => {
+                      e.preventDefault();
+                      commitSelection(s.name);
+                    }}>
+                    <Navigation2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <span className="flex-1 truncate station-name-hover">
+                      {s.name}
+                      {s.wheelchair_boarding === 1 && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
+                    </span>
+                    <div className="flex gap-1 shrink-0">
+                      {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Section Adresses */}
+            {addressMatches.length > 0 && (
+              <div>
+                <div className="bg-slate-100/60 dark:bg-white/3 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-200/50 dark:border-white/5 border-t border-slate-200/50 dark:border-white/5">
+                  <MapIcon className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>Adresses &amp; Lieux</span>
+                </div>
+                {addressMatches.map((addr, idx) => (
+                  <button key={idx}
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
+                    onMouseDown={e => {
+                      e.preventDefault();
+                      commitSelection(addr.label);
+                    }}>
+                    <MapIcon className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <div className="truncate font-medium">{addr.label}</div>
+                      {addr.postcode && addr.city && (
+                        <div className="text-[11px] text-slate-500 truncate">
+                          {addr.postcode} {addr.city}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
-
-      {open && (stationMatches.length > 0 || addressMatches.length > 0) && (
-        <div className={isMobileFullscreen ? "flex-1 overflow-y-auto bg-transparent border-0 rounded-none shadow-none mt-3 pb-6" : "absolute z-50 top-full mt-1 left-0 right-0 bg-slate-50 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 rounded-lg shadow-2xl overflow-hidden max-h-80 overflow-y-auto"}>
-          {/* Section Stations */}
-          {stationMatches.length > 0 && (
-            <div>
-              <div className="bg-slate-100/60 dark:bg-white/3 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-200/50 dark:border-white/5">
-                <Train className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>Stations de Métro</span>
-              </div>
-              {stationMatches.map(s => (
-                <button key={s.id}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
-                  onMouseDown={e => {
-                    e.preventDefault();
-                    setQuery(s.name); onChange(s.name); setOpen(false);
-                  }}>
-                  <Navigation2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                  <span className="flex-1 truncate station-name-hover">
-                    {s.name}
-                    {s.wheelchair_boarding === 1 && <Accessibility className="pmr-emoticon hidden text-blue-500 dark:text-sky-400" />}
-                  </span>
-                  <div className="flex gap-1 shrink-0">
-                    {s.lines?.slice(0, 3).map(l => <LineBadge key={l} line={l} size="sm" />)}
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Section Adresses */}
-          {addressMatches.length > 0 && (
-            <div>
-              <div className="bg-slate-100/60 dark:bg-white/3 px-3 py-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400 tracking-wider uppercase flex items-center gap-1.5 border-b border-slate-200/50 dark:border-white/5 border-t border-slate-200/50 dark:border-white/5">
-                <MapIcon className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>Adresses & Lieux</span>
-              </div>
-              {addressMatches.map((addr, idx) => (
-                <button key={idx}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/6 transition-colors text-left"
-                  onMouseDown={e => {
-                    e.preventDefault();
-                    setQuery(addr.label); onChange(addr.label); setOpen(false);
-                  }}>
-                  <MapIcon className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    <div className="truncate font-medium">{addr.label}</div>
-                    {addr.postcode && addr.city && (
-                      <div className="text-[11px] text-slate-500 truncate">
-                        {addr.postcode} {addr.city}
-                      </div>
-                    )}
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
+      {mobilePortal}
+    </>
   );
 }
 
@@ -2273,11 +2810,13 @@ function RouteDisruptions({ disruptions, routeLines }: { disruptions: TrafficRep
 
 interface TrafficReportsWidgetProps {
   reports: TrafficReport[];
+  inlineMobile?: boolean;
 }
 
-function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
+function TrafficReportsWidget({ reports, inlineMobile = false }: TrafficReportsWidgetProps) {
   const [isExpanded, setIsExpanded] = useState(false);
   const [selectedLine, setSelectedLine] = useState<string | null>(null);
+  const isMobile = useIsMobile();
 
   const metroLines = ["1", "2", "3", "3b", "4", "5", "6", "7", "7b", "8", "9", "10", "11", "12", "13", "14"];
   const rerLines = ["A", "B", "C", "D", "E"];
@@ -2327,28 +2866,29 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
     return (
       <button
         onClick={() => setIsExpanded(true)}
-        className="fixed md:absolute top-4 right-4 z-[1000] flex items-center gap-2 px-4 py-3 md:px-3 md:py-2 rounded-xl shadow-lg border text-white md:text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-[#FF639C]/60 border-[#FF639C]/50 hover:bg-[#FF639C]/75 dark:text-slate-200"
+        aria-label="Afficher les informations trafic"
+        className={`${inlineMobile ? "shrink-0 h-11 md:h-auto md:absolute md:top-4 md:right-4" : "fixed md:absolute top-4 right-4"} z-[1000] flex items-center gap-2 px-3.5 py-2.5 md:px-3 md:py-2 rounded-xl shadow-lg border text-white md:text-sm font-semibold transition-all hover:scale-105 active:scale-95 cursor-pointer bg-[#FF639C]/80 border-[#FF639C]/60 hover:bg-[#FF639C]/90 dark:text-slate-100 pointer-events-auto`}
         style={{ backdropFilter: "blur(8px)" }}
       >
         {hasDisruptions ? (() => {
           const hasPerturbation = reports.some(r => !isTravaux(r));
-          const pingClass = hasPerturbation ? "bg-red-400" : "bg-amber-400";
-          const dotClass = hasPerturbation ? "bg-red-500" : "bg-amber-500";
+          const pingClass = hasPerturbation ? "bg-red-300" : "bg-amber-300";
+          const dotClass = hasPerturbation ? "bg-red-500" : "bg-amber-400";
           return (
             <>
-              <span className="relative flex h-2 w-2">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
                 <span className={`animate-ping absolute inline-flex h-full w-full rounded-full ${pingClass} opacity-75`}></span>
-                <span className={`relative inline-flex rounded-full h-2 w-2 ${dotClass}`}></span>
+                <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${dotClass}`}></span>
               </span>
-              <span className="text-xs">
-                {reports.length} perturbation{reports.length > 1 ? "s" : ""}
+              <span className="text-xs whitespace-nowrap">
+                {isMobile ? `${reports.length}` : `${reports.length} perturbation${reports.length > 1 ? "s" : ""}`}
               </span>
             </>
           );
         })() : (
           <>
-            <span className="h-2 w-2 rounded-full bg-green-500" />
-            <span className="text-xs">Trafic normal</span>
+            <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 shrink-0" />
+            <span className="text-xs whitespace-nowrap">{isMobile ? "Trafic" : "Trafic normal"}</span>
           </>
         )}
       </button>
@@ -2356,10 +2896,18 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
   }
 
   return (
-    <div
-      className="fixed md:absolute top-4 right-4 z-[1000] w-[calc(100vw-2rem)] md:w-[340px] rounded-2xl shadow-2xl border flex flex-col max-h-[80vh] overflow-hidden bg-white/90 border-slate-200/80 dark:bg-slate-900/90 dark:border-white/10"
-      style={{ backdropFilter: "blur(12px)" }}
-    >
+    <>
+      {isMobile && (
+        <div
+          onClick={() => { setIsExpanded(false); setSelectedLine(null); }}
+          className="fixed inset-0 z-[2400] bg-black/40 backdrop-blur-[2px]"
+          aria-hidden="true"
+        />
+      )}
+      <div
+        className="fixed md:absolute top-3 md:top-4 left-3 right-3 md:left-auto md:right-4 z-[2500] md:z-[1000] md:w-[340px] rounded-2xl shadow-2xl border flex flex-col max-h-[80dvh] overflow-hidden bg-white/95 border-slate-200/80 dark:bg-slate-900/95 dark:border-white/10 pointer-events-auto"
+        style={{ backdropFilter: "blur(12px)" }}
+      >
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200/80 dark:border-white/10">
         <div className="flex items-center gap-1.5 text-slate-800 dark:text-white">
@@ -2491,7 +3039,8 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
             })
         )}
       </div>
-    </div>
+      </div>
+    </>
   );
 }
 
@@ -2499,11 +3048,20 @@ function TrafficReportsWidget({ reports }: TrafficReportsWidgetProps) {
 
 
 type SidebarView = "search" | "network";
+type SheetSnap = "peek" | "half" | "full";
 
 export default function App() {
   const isMobile = useIsMobile();
-  const [isPanelOpen, setIsPanelOpen] = useState(false);
+  const [sheetSnap, setSheetSnap] = useState<SheetSnap>("peek");
+  const [dragOffsetY, setDragOffsetY] = useState<number | null>(null);
+  const [viewportH, setViewportH] = useState(() => (typeof window !== "undefined" ? window.innerHeight : 800));
   const [isDarkMode, setIsDarkMode] = useState(false);
+
+  useEffect(() => {
+    const updateH = () => setViewportH(window.innerHeight);
+    window.addEventListener("resize", updateH);
+    return () => window.removeEventListener("resize", updateH);
+  }, []);
 
   useEffect(() => {
     if (isDarkMode) {
@@ -2533,7 +3091,6 @@ export default function App() {
   const [sidebarView, setSidebarView] = useState<SidebarView>("search");
   const [expandedSteps, setExpandedSteps] = useState<Set<number>>(new Set());
   const [trafficReports, setTrafficReports] = useState<TrafficReport[]>([]);
-  const [customHeight, setCustomHeight] = useState<number | null>(null);
   const hasDraggedRef = useRef(false);
   const contentRef = useRef<HTMLDivElement>(null);
   const [addressResult, setAddressResult] = useState<AddressRouteResponse | null>(null);
@@ -2542,66 +3099,219 @@ export default function App() {
   // Ref pour le polling refresh — stocke l'intervalle sans déclencher de re-render
   const refreshIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
-    if (e.button !== 0 && e.pointerType === "mouse") return;
+  // ── Mobile bottom sheet snap geometry (GPU-composited translateY) ──────────
+  const sheetMetrics = useMemo(() => {
+    const fullH = Math.round(viewportH * 0.9);
+    const halfH = Math.max(320, Math.round(viewportH * 0.56));
+    const peekH = routeDetail ? 168 : 160;
+    return {
+      fullH,
+      offsets: {
+        full: 0,
+        half: Math.max(0, fullH - halfH),
+        peek: Math.max(0, fullH - peekH),
+      },
+    };
+  }, [viewportH, routeDetail]);
+
+  const currentTranslateY = dragOffsetY !== null ? dragOffsetY : sheetMetrics.offsets[sheetSnap];
+
+  // Shared pointer-drag controller for handle, header, and content pull-down
+  const startSheetDrag = useCallback((startY: number, pointerId: number | null, captureEl: HTMLElement | null) => {
     hasDraggedRef.current = false;
-    const target = e.currentTarget;
-    try {
-      target.setPointerCapture(e.pointerId);
-    } catch (err) { }
+    const baseOffset = sheetMetrics.offsets[sheetSnap];
+    const maxOffset = sheetMetrics.offsets.peek;
+
+    let lastY = startY;
+    let lastTime = performance.now();
+    let velocityY = 0; // px / ms (positive = dragging down)
+    let latestOffset = baseOffset;
+
+    if (captureEl && pointerId !== null) {
+      try { captureEl.setPointerCapture(pointerId); } catch { }
+    }
 
     const onPointerMove = (moveEvent: PointerEvent) => {
+      const dy = moveEvent.clientY - startY;
+      if (!hasDraggedRef.current && Math.abs(dy) < 6) return;
       hasDraggedRef.current = true;
-      const height = window.innerHeight - moveEvent.clientY;
-      const minHeight = 96; // 6rem peek height
-      const maxHeight = window.innerHeight * 0.85;
-      const clampedHeight = Math.max(minHeight, Math.min(maxHeight, height));
-      setCustomHeight(clampedHeight);
+
+      const now = performance.now();
+      const dt = Math.max(1, now - lastTime);
+      const instantVy = (moveEvent.clientY - lastY) / dt;
+      velocityY = velocityY * 0.4 + instantVy * 0.6;
+      lastY = moveEvent.clientY;
+      lastTime = now;
+
+      let nextOffset = baseOffset + dy;
+      // Rubber-band resistance past top/bottom bounds
+      if (nextOffset < 0) {
+        nextOffset = nextOffset * 0.22;
+      } else if (nextOffset > maxOffset) {
+        nextOffset = maxOffset + (nextOffset - maxOffset) * 0.22;
+      }
+      latestOffset = nextOffset;
+      setDragOffsetY(nextOffset);
     };
 
     const onPointerUp = (upEvent: PointerEvent) => {
-      try {
-        target.releasePointerCapture(upEvent.pointerId);
-      } catch (err) { }
+      if (captureEl && pointerId !== null) {
+        try { captureEl.releasePointerCapture(upEvent.pointerId); } catch { }
+      }
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
 
-      setCustomHeight(prev => {
-        if (prev === null) return null;
-        const threshold = 180; // snap threshold
-        if (prev < threshold) {
-          setIsPanelOpen(false);
-        } else {
-          setIsPanelOpen(true);
-        }
-        return null;
-      });
+      if (!hasDraggedRef.current) {
+        setDragOffsetY(null);
+        return;
+      }
+
+      const { full, half, peek } = sheetMetrics.offsets;
+      let targetSnap: SheetSnap = sheetSnap;
+
+      // Velocity-aware fling physics (MD3 / Apple HIG)
+      if (velocityY > 0.35) {
+        if (velocityY > 1.1) targetSnap = "peek";
+        else targetSnap = sheetSnap === "full" ? "half" : "peek";
+      } else if (velocityY < -0.35) {
+        if (velocityY < -1.1) targetSnap = "full";
+        else targetSnap = sheetSnap === "peek" ? "half" : "full";
+      } else {
+        // Snap to nearest point
+        const candidates: [SheetSnap, number][] = [
+          ["full", Math.abs(latestOffset - full)],
+          ["half", Math.abs(latestOffset - half)],
+          ["peek", Math.abs(latestOffset - peek)],
+        ];
+        candidates.sort((a, b) => a[1] - b[1]);
+        targetSnap = candidates[0][0];
+      }
+
+      setSheetSnap(targetSnap);
+      setDragOffsetY(null);
     };
 
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  }, [sheetMetrics, sheetSnap]);
+
+  const handleSheetHeaderPointerDown = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (!isMobile) return;
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    // Let interactive buttons inside the header handle their own taps
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest("button[data-no-drag='true'], input, a")) return;
+    startSheetDrag(e.clientY, e.pointerId, e.currentTarget);
+  }, [isMobile, startSheetDrag]);
+
+  // Seamless pull-down from top of scrollable sheet content (MD3 rule)
+  const contentTouchStartYRef = useRef<number | null>(null);
+  const contentDragActiveRef = useRef(false);
+  const contentDragLastYRef = useRef(0);
+  const contentDragLastTimeRef = useRef(0);
+  const contentDragVelRef = useRef(0);
+  const contentDragBaseRef = useRef(0);
+  const contentDragOffsetRef = useRef(0);
+
+  const handleContentTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (!isMobile || e.touches.length !== 1) return;
+    contentTouchStartYRef.current = e.touches[0].clientY;
+    contentDragActiveRef.current = false;
+    contentDragLastYRef.current = e.touches[0].clientY;
+    contentDragLastTimeRef.current = performance.now();
+    contentDragVelRef.current = 0;
+    contentDragBaseRef.current = sheetMetrics.offsets[sheetSnap];
+    contentDragOffsetRef.current = contentDragBaseRef.current;
+  }, [isMobile, sheetMetrics, sheetSnap]);
+
+  const handleContentTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    if (!isMobile || contentTouchStartYRef.current === null || e.touches.length !== 1) return;
+    const el = contentRef.current;
+    if (!el) return;
+
+    const currentY = e.touches[0].clientY;
+    const dy = currentY - contentTouchStartYRef.current;
+    const atTop = el.scrollTop <= 0;
+
+    // Activate sheet drag if pulling down at scrollTop === 0, OR pulling up while in peek
+    if (!contentDragActiveRef.current) {
+      if ((atTop && dy > 10) || (sheetSnap === "peek" && dy < -10)) {
+        contentDragActiveRef.current = true;
+      } else {
+        return;
+      }
+    }
+
+    const now = performance.now();
+    const dt = Math.max(1, now - contentDragLastTimeRef.current);
+    const instantVy = (currentY - contentDragLastYRef.current) / dt;
+    contentDragVelRef.current = contentDragVelRef.current * 0.4 + instantVy * 0.6;
+    contentDragLastYRef.current = currentY;
+    contentDragLastTimeRef.current = now;
+
+    const maxOffset = sheetMetrics.offsets.peek;
+    let nextOffset = contentDragBaseRef.current + dy;
+    if (nextOffset < 0) nextOffset = nextOffset * 0.22;
+    else if (nextOffset > maxOffset) nextOffset = maxOffset + (nextOffset - maxOffset) * 0.22;
+
+    contentDragOffsetRef.current = nextOffset;
+    setDragOffsetY(nextOffset);
+  }, [isMobile, sheetMetrics, sheetSnap]);
+
+  const handleContentTouchEnd = useCallback(() => {
+    if (!contentDragActiveRef.current) {
+      contentTouchStartYRef.current = null;
+      return;
+    }
+    contentDragActiveRef.current = false;
+    contentTouchStartYRef.current = null;
+
+    const vy = contentDragVelRef.current;
+    const latestOffset = contentDragOffsetRef.current;
+    const { full, half, peek } = sheetMetrics.offsets;
+    let targetSnap: SheetSnap = sheetSnap;
+
+    if (vy > 0.35) {
+      targetSnap = vy > 1.1 ? "peek" : (sheetSnap === "full" ? "half" : "peek");
+    } else if (vy < -0.35) {
+      targetSnap = vy < -1.1 ? "full" : (sheetSnap === "peek" ? "half" : "full");
+    } else {
+      const candidates: [SheetSnap, number][] = [
+        ["full", Math.abs(latestOffset - full)],
+        ["half", Math.abs(latestOffset - half)],
+        ["peek", Math.abs(latestOffset - peek)],
+      ];
+      candidates.sort((a, b) => a[1] - b[1]);
+      targetSnap = candidates[0][0];
+    }
+
+    setSheetSnap(targetSnap);
+    setDragOffsetY(null);
+  }, [sheetMetrics, sheetSnap]);
+
+  const cycleSheetSnap = useCallback(() => {
+    setSheetSnap(prev => (prev === "peek" ? "half" : prev === "half" ? "full" : "peek"));
   }, []);
 
-  const handleInputFocus = useCallback((type: "from" | "to") => {
-    if (!isMobile) return;
-    setIsPanelOpen(true);
-    setTimeout(() => {
-      if (!contentRef.current) return;
-      const inputs = contentRef.current.querySelectorAll("input");
-      const targetInput = type === "from" ? inputs[0] : inputs[1];
-      if (targetInput) {
-        const container = contentRef.current;
-        const targetRect = targetInput.getBoundingClientRect();
-        const containerRect = container.getBoundingClientRect();
-        const relativeTop = targetRect.top - containerRect.top + container.scrollTop;
-
-        container.scrollTo({
-          top: relativeTop - 16,
-          behavior: "smooth"
-        });
-      }
-    }, 150);
+  const handleSetDepartureFromMap = useCallback((name: string) => {
+    setFrom(name);
+    setSidebarView("search");
+    if (isMobile) setSheetSnap("half");
   }, [isMobile]);
+
+  const handleSetArrivalFromMap = useCallback((name: string) => {
+    setTo(name);
+    setSidebarView("search");
+    if (isMobile) setSheetSnap("half");
+  }, [isMobile]);
+
+  const handleMapBackgroundClick = useCallback(() => {
+    if (isMobile && sheetSnap !== "peek") {
+      setSheetSnap("peek");
+    }
+  }, [isMobile, sheetSnap]);
 
   const deduplicatedStations = useMemo(() => {
     const map = new Map<string, Station>();
@@ -2678,12 +3388,13 @@ export default function App() {
       const depTime = showDepTime ? (departureTime || undefined) : undefined;
       const res = await api.addressRoute(from, to, depTime);
       setAddressResult(res);
+      if (isMobile) setSheetSnap("half");
     } catch (e) {
       setError("Aucun trajet trouvé. Vérifiez les stations ou adresses.");
     } finally {
       setLoading(false);
     }
-  }, [from, to, departureTime, showDepTime, backendOk]);
+  }, [from, to, departureTime, showDepTime, backendOk, isMobile]);
 
   const selectOption = useCallback(async (idx: number) => {
     setSelectedIdx(idx);
@@ -2696,7 +3407,7 @@ export default function App() {
       } else {
         const depTime = showDepTime ? (departureTime || undefined) : undefined;
         setRouteDetail(await api.route(from, to, idx, depTime, stations));
-        if (isMobile) setIsPanelOpen(true);
+        if (isMobile) setSheetSnap("half");
       }
     } catch (e: any) {
       setError("Impossible de charger le détail du trajet : " + (e?.message || String(e)));
@@ -2768,7 +3479,7 @@ export default function App() {
       realtime_source: opt.realtime_source,
     });
 
-    if (isMobile) setIsPanelOpen(true);
+    if (isMobile) setSheetSnap("half");
   }, [stations, isMobile]);
 
   // Polling refresh toutes les 30s quand un détail est affiché
@@ -2914,24 +3625,22 @@ export default function App() {
 
 
   return (
-    <div className={`flex flex-col md:flex-row h-screen overflow-hidden relative ${isDarkMode ? "dark" : ""}`}
+    <div className={`flex flex-col md:flex-row h-[100dvh] overflow-hidden relative ${isDarkMode ? "dark" : ""}`}
       style={{ fontFamily: "Inter, system-ui, sans-serif", background: isDarkMode ? "#0e1118" : "#f8fafc" }}>
 
-      {/* ── Sidebar ── */}
+      {/* ── Sidebar / Mobile Bottom Sheet ── */}
       <aside
         role="complementary"
         aria-label="Panneau de navigation"
         className={[
           // shared
           "flex flex-col overflow-hidden bg-white dark:bg-[#12151e] border-slate-200 dark:border-white/8",
-          // mobile: fixed bottom-sheet
+          // mobile: fixed bottom-sheet with GPU-composited translateY
           "fixed bottom-0 left-0 right-0 z-[2000]",
-          "rounded-t-2xl border-t shadow-2xl",
-          customHeight !== null ? "transition-none translate-y-0" : "transition-transform duration-300 ease-in-out",
-          customHeight !== null ? "" : (isPanelOpen ? "translate-y-0" : "translate-y-[calc(100%-6rem)]"),
-          "max-h-[85vh]",
+          "rounded-t-[24px] border-t shadow-[0_-8px_30px_rgba(0,0,0,0.14)] dark:shadow-[0_-8px_32px_rgba(0,0,0,0.5)]",
+          dragOffsetY !== null ? "transition-none will-change-transform" : "mobile-sheet-spring",
           // tablet: static sidebar, narrower
-          "md:relative md:translate-y-0 md:max-h-full",
+          "md:relative md:translate-y-0 md:max-h-full md:transition-none",
           "md:rounded-none md:border-t-0 md:border-r md:shadow-none",
           "md:w-[320px] md:shrink-0",
           // desktop: full sidebar width
@@ -2940,58 +3649,148 @@ export default function App() {
         style={
           isMobile
             ? {
-              height: customHeight !== null ? `${customHeight}px` : undefined,
-              maxHeight: customHeight !== null ? "none" : undefined,
+              height: `${sheetMetrics.fullH}px`,
+              transform: `translate3d(0, ${currentTranslateY}px, 0)`,
             }
             : undefined
         }
       >
 
-        {/* Mobile drag handle */}
-        <button
-          className="md:hidden flex justify-center pt-3 pb-3 w-full shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 select-none touch-none cursor-ns-resize"
-          onPointerDown={handlePointerDown}
-          onClick={(e) => {
-            if (hasDraggedRef.current) {
-              e.preventDefault();
-              e.stopPropagation();
-              return;
-            }
-            setIsPanelOpen(v => !v);
-          }}
-          aria-label={isPanelOpen ? "Réduire le panneau" : "Agrandir le panneau"}
-          aria-expanded={isPanelOpen}
+        {/* Mobile draggable header zone (handle + brand bar) */}
+        <div
+          onPointerDown={handleSheetHeaderPointerDown}
+          className="shrink-0 touch-none select-none md:touch-auto"
         >
-          <div className="w-14 h-1.5 rounded-full bg-slate-300 dark:bg-white/20" aria-hidden="true" />
-        </button>
+          {/* Mobile drag handle (MD3: >=44px hit area, tappable to cycle snaps) */}
+          <button
+            type="button"
+            className="md:hidden flex items-center justify-center pt-3 pb-2 w-full min-h-[36px] focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-ns-resize"
+            onClick={(e) => {
+              if (hasDraggedRef.current) {
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+              }
+              cycleSheetSnap();
+            }}
+            aria-label={sheetSnap === "peek" ? "Ouvrir le panneau" : sheetSnap === "half" ? "Agrandir le panneau" : "Réduire le panneau"}
+            aria-expanded={sheetSnap !== "peek"}
+          >
+            <div className="w-11 h-1.5 rounded-full bg-slate-300 dark:bg-white/25" aria-hidden="true" />
+          </button>
 
-        {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b shrink-0 border-slate-200 dark:border-white/8">
-          <div className="flex items-center gap-2.5">
-            {isDarkMode ? (
-              <img src={`${import.meta.env.BASE_URL}logo_dark.png`} alt="Paris'Go Logo" className="w-32 h-8 object-contain" />
-            ) : (
-              <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Paris'Go Logo" className="w-32 h-8 object-contain" />
-            )}
+          {/* Header */}
+          <div className="flex items-center justify-between px-4 md:px-5 pb-2.5 md:py-4 border-b border-slate-200/80 dark:border-white/8">
+            <div className="flex items-center gap-2.5">
+              {isDarkMode ? (
+                <img src={`${import.meta.env.BASE_URL}logo_dark.png`} alt="Paris'Go Logo" className="w-28 md:w-32 h-7 md:h-8 object-contain" />
+              ) : (
+                <img src={`${import.meta.env.BASE_URL}logo.png`} alt="Paris'Go Logo" className="w-28 md:w-32 h-7 md:h-8 object-contain" />
+              )}
+            </div>
+            <div className="flex items-center gap-0.5">
+              <button
+                data-no-drag="true"
+                onClick={() => { setSidebarView("search"); if (isMobile && sheetSnap === "peek") setSheetSnap("half"); }}
+                className={`w-10 h-10 md:w-auto md:h-auto flex items-center justify-center md:p-1.5 rounded-lg md:rounded-md transition-colors ${sidebarView === "search" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"}`}
+                title="Recherche"
+                aria-label="Recherche d'itinéraire"
+              >
+                <MapIcon className="w-5 h-5 md:w-4 md:h-4" />
+              </button>
+              <button
+                data-no-drag="true"
+                onClick={() => { setSidebarView("network"); if (isMobile && sheetSnap === "peek") setSheetSnap("half"); }}
+                className={`w-10 h-10 md:w-auto md:h-auto flex items-center justify-center md:p-1.5 rounded-lg md:rounded-md transition-colors ${sidebarView === "network" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"}`}
+                title="Réseau"
+                aria-label="Statistiques du réseau"
+              >
+                <Network className="w-5 h-5 md:w-4 md:h-4" />
+              </button>
+              <div className="w-px h-5 bg-slate-200 dark:bg-white/10 mx-1" />
+              <button
+                data-no-drag="true"
+                onClick={() => setIsDarkMode(!isDarkMode)}
+                className="w-10 h-10 md:w-auto md:h-auto flex items-center justify-center md:p-1.5 rounded-lg md:rounded-md transition-colors text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200 dark:hover:bg-white/10"
+                title={isDarkMode ? "Thème clair" : "Thème sombre"}
+                aria-label={isDarkMode ? "Passer au thème clair" : "Passer au thème sombre"}
+              >
+                {isDarkMode ? <Sun className="w-5 h-5 md:w-4 md:h-4 text-yellow-500" /> : <Moon className="w-5 h-5 md:w-4 md:h-4" />}
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-0.5">
-            <button onClick={() => setSidebarView("search")}
-              className={`p-2.5 md:p-1.5 rounded-md transition-colors ${sidebarView === "search" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300"}`}
-              title="Recherche"><MapIcon className="w-5 h-5 md:w-4 md:h-4" /></button>
-            <button onClick={() => setSidebarView("network")}
-              className={`p-2.5 md:p-1.5 rounded-md transition-colors ${sidebarView === "network" ? "bg-slate-200 dark:bg-white/10 text-slate-900 dark:text-white" : "text-slate-600 dark:text-slate-500 hover:text-slate-700 dark:text-slate-300"}`}
-              title="Réseau"><Network className="w-5 h-5 md:w-4 md:h-4" /></button>
-            <div className="w-px h-5 bg-slate-200 dark:bg-white/10 mx-1" />
-            <button onClick={() => setIsDarkMode(!isDarkMode)}
-              className="p-2.5 md:p-1.5 rounded-md transition-colors text-slate-600 dark:text-slate-500 hover:text-slate-900 dark:text-white hover:bg-slate-200 dark:hover:bg-white/10"
-              title={isDarkMode ? "Thème clair" : "Thème sombre"}>
-              {isDarkMode ? <Sun className="w-5 h-5 md:w-4 md:h-4 text-yellow-500" /> : <Moon className="w-5 h-5 md:w-4 md:h-4" />}
-            </button>
-          </div>
+
+          {/* Mobile Peek Quick-Action Bar (visible when collapsed to peek so user immediately knows what to do) */}
+          {isMobile && sheetSnap === "peek" && dragOffsetY === null && (
+            <div className="px-4 py-3 bg-white dark:bg-[#12151e]">
+              {routeDetail ? (
+                <button
+                  type="button"
+                  data-no-drag="true"
+                  onClick={() => setSheetSnap("half")}
+                  className="w-full min-h-[48px] flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#1e2433] border border-slate-200/80 dark:border-white/10 active:scale-[0.99] transition-transform"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-sm font-bold font-mono text-slate-900 dark:text-white shrink-0">
+                      {fmtMin(routeDetail.duration_minutes)}
+                    </span>
+                    <span className="text-slate-300 dark:text-white/20">·</span>
+                    <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                      {selectedLines.slice(0, 4).map((l, i) => (
+                        <span key={i} className="flex items-center">
+                          {i > 0 && <ChevronRight className="w-2.5 h-2.5 text-slate-400" />}
+                          <LineBadge line={l} size="sm" />
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <span className="flex items-center gap-1 text-xs font-semibold text-blue-600 dark:text-blue-400 shrink-0">
+                    Étapes <ChevronUp className="w-4 h-4" />
+                  </span>
+                </button>
+              ) : addressResult && addressResult.options.length > 0 ? (
+                <button
+                  type="button"
+                  data-no-drag="true"
+                  onClick={() => setSheetSnap("half")}
+                  className="w-full min-h-[48px] flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#FF639C]/15 dark:bg-[#FF9FC2]/15 border border-[#FF639C]/30 text-slate-900 dark:text-white active:scale-[0.99] transition-transform"
+                >
+                  <span className="text-sm font-semibold">
+                    {addressResult.options.length} itinéraire{addressResult.options.length > 1 ? "s" : ""} trouvé{addressResult.options.length > 1 ? "s" : ""}
+                  </span>
+                  <span className="flex items-center gap-1 text-xs font-semibold text-[#d93672] dark:text-[#FF9FC2]">
+                    Voir <ChevronUp className="w-4 h-4" />
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-no-drag="true"
+                  onClick={() => { setSidebarView("search"); setSheetSnap("half"); }}
+                  className="w-full min-h-[48px] flex items-center justify-between px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-[#1e2433] border border-slate-200 dark:border-white/10 text-left active:scale-[0.99] transition-transform"
+                >
+                  <span className="flex items-center gap-2.5 text-sm font-medium text-slate-600 dark:text-slate-300 truncate">
+                    <Search className="w-4 h-4 text-[#FF639C] shrink-0" />
+                    <span className="truncate">
+                      {from || to ? `${from || "Départ"} → ${to || "Arrivée"}` : "Où allez-vous ? Planifier un trajet…"}
+                    </span>
+                  </span>
+                  <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Content */}
-        <div ref={contentRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4 mobile-panel-content" style={{ scrollbarWidth: "thin" }}>
+        <div
+          ref={contentRef}
+          onTouchStart={handleContentTouchStart}
+          onTouchMove={handleContentTouchMove}
+          onTouchEnd={handleContentTouchEnd}
+          className="flex-1 overflow-y-auto px-4 py-4 space-y-4 mobile-panel-content"
+          style={{ scrollbarWidth: "thin" }}
+        >
 
           {backendOk === false && (
             <div className="flex items-center gap-2 px-3 py-2.5 bg-red-900/20 border border-red-500/20 rounded-lg text-xs text-red-400">
@@ -3002,7 +3801,7 @@ export default function App() {
           {sidebarView === "search" && (
             <>
               {!addressResult && (
-                <div className="space-y-1 pb-1">
+                <div className="space-y-1 pb-1 hidden md:block">
                   <p className="text-s text-slate-500 dark:text-slate-400 leading-normal">
                     Go, Go, Paris'Go !
                   </p>
@@ -3013,11 +3812,16 @@ export default function App() {
                 <SmartInput
                   value={from} onChange={v => { setFrom(v); if (addressResult) reset(); }}
                   placeholder="Départ (adresse ou station)" stations={deduplicatedStations}
-                  icon={<div className="w-2 h-2 rounded-full bg-green-400" />}
+                  label="Point de départ"
+                  icon={<div className="w-2.5 h-2.5 md:w-2 md:h-2 rounded-full bg-green-400" />}
                 />
                 <div className="flex items-center gap-2">
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
-                  <button onClick={swap} className="p-2 md:p-1.5 rounded-md bg-slate-100 dark:bg-white/5 hover:bg-slate-200 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:text-white transition-colors">
+                  <button
+                    onClick={swap}
+                    aria-label="Inverser départ et arrivée"
+                    className="w-10 h-10 md:w-auto md:h-auto flex items-center justify-center md:p-1.5 rounded-lg md:rounded-md bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white active:scale-95 transition-all"
+                  >
                     <ArrowLeftRight className="w-4 h-4 md:w-3.5 md:h-3.5" />
                   </button>
                   <div className="flex-1 h-px bg-slate-100 dark:bg-white/5" />
@@ -3025,7 +3829,8 @@ export default function App() {
                 <SmartInput
                   value={to} onChange={v => { setTo(v); if (addressResult) reset(); }}
                   placeholder="Arrivée (adresse ou station)" stations={deduplicatedStations}
-                  icon={<div className="w-2 h-2 rounded-full bg-red-400" />}
+                  label="Destination"
+                  icon={<div className="w-2.5 h-2.5 md:w-2 md:h-2 rounded-full bg-red-400" />}
                 />
 
                 <div>
@@ -3169,7 +3974,12 @@ export default function App() {
         aria-label="Carte du réseau de transport"
         className="absolute inset-0 md:relative md:h-auto md:flex-1 z-0"
       >
-        <MapStationSearch stations={deduplicatedStations} onSelect={setFocusedStation} />
+        {/* Top Floating Controls: single clean row on mobile, independent anchors on desktop */}
+        <div className="safe-top px-3 md:p-0 fixed md:static top-0 left-0 right-0 z-[1000] flex items-center gap-2 md:block pointer-events-none">
+          <MapStationSearch stations={deduplicatedStations} onSelect={setFocusedStation} inlineMobile />
+          <TrafficReportsWidget reports={trafficReports} inlineMobile />
+        </div>
+
         <CustomMap
           focusedStation={focusedStation}
           onFocusedStationClear={clearFocusedStation}
@@ -3180,18 +3990,16 @@ export default function App() {
           edges={edges}
           isDarkMode={isDarkMode}
           isMobile={isMobile}
-          onSetDeparture={setFrom}
-          onSetArrival={setTo}
+          onSetDeparture={handleSetDepartureFromMap}
+          onSetArrival={handleSetArrivalFromMap}
+          onMapBackgroundClick={handleMapBackgroundClick}
           trafficReports={trafficReports}
         />
 
-        {/* Widget d'informations trafic */}
-        <TrafficReportsWidget reports={trafficReports} />
-
-        {/* Pill de résumé flottante */}
+        {/* Pill de résumé flottante (desktop uniquement ; sur mobile le résumé est intégré dans le tiroir) */}
 
         {routeDetail && (
-          <div className="absolute bottom-[7.5rem] md:bottom-6 left-1/2 -translate-x-1/2 z-[1000] pointer-events-none w-full flex justify-center px-4">
+          <div className="hidden md:flex absolute bottom-6 left-1/2 -translate-x-1/2 z-[1000] pointer-events-none w-full justify-center px-4">
             <div className="flex items-center justify-center gap-2.5 md:gap-3 px-4 py-2.5 rounded-full shadow-2xl text-xs md:text-sm font-medium text-slate-900 dark:text-white border border-slate-200 dark:border-white/10 max-w-[90vw] md:max-w-none"
               style={{ background: isDarkMode ? "rgba(18,21,30,0.92)" : "rgba(255,255,255,0.92)", backdropFilter: "blur(8px)" }}>
               <span className="font-mono whitespace-nowrap shrink-0 flex flex-row items-center">{routeDetail.departure_time} <ChevronRight className="w-3 h-3 mx-2" /> {routeDetail.arrival_time}</span>
