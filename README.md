@@ -10,7 +10,7 @@
 
 L’application est accessible sur **[paris-go.yoannseurat.com](https://paris-go.yoannseurat.com/)**.
 
-Le frontend est publié sur GitHub Pages et communique avec une API hébergée séparément sur [Render](render.com/).
+Le frontend est publié sur GitHub Pages et communique avec une API hébergée séparément sur [paris-go-api.yoannseurat.com](https://paris-go-api.yoannseurat.com/).
 
 ---
 
