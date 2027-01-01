@@ -68,6 +68,10 @@ GTFS_REFRESH_CHECK_TIMEOUT_SECONDS = _parse_positive_int_env(
     15,
 )
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+ENABLE_API_DOCS = (
+    os.environ.get("ENABLE_API_DOCS", "false").strip().lower()
+    in ("1", "true", "yes", "on")
+)
 ACCEPTED_ROUTE_TYPES = {1, 2, 12}
 # Pour route_type 2 (train), seuls les RER A–E sont conservés.
 # Les Transiliens (H, J, K, L, N, P, R, U, V) et TER sont exclus.

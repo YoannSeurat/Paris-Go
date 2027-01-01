@@ -217,7 +217,13 @@ async def lifespan(app: FastAPI):
 # Application
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="Paris Go", lifespan=lifespan)
+app = FastAPI(
+    title="Paris Go",
+    lifespan=lifespan,
+    docs_url="/docs" if config.ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if config.ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if config.ENABLE_API_DOCS else None,
+)
 
 _default_cors_origins = [
     "http://localhost:5173",

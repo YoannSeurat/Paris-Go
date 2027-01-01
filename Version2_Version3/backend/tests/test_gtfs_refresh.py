@@ -290,7 +290,10 @@ class TestDatasetManagerAndVersionedSQLite(unittest.TestCase):
         # Une fois la requête v1 terminée, le dossier v1 a été nettoyé automatiquement
         self.assertFalse(os.path.exists(snap_v1.data_dir))
         self.assertTrue(os.path.exists(snap_v2.data_dir))
-        self.assertEqual(manager.get_status()["retired_versions_pending_cleanup"], 0)
+        status = manager.get_status()
+        self.assertEqual(status["retired_versions_pending_cleanup"], 0)
+        self.assertNotIn("schedule_db_path", status)
+        self.assertTrue(status["schedule_db_ready"])
 
         manager.close_all_connections()
 
@@ -599,7 +602,13 @@ class TestFastAPILifespanRefresh(unittest.TestCase):
                     self.assertEqual(status_after_ok["active_version"], "v_refreshed")
                     self.assertEqual(status_after_ok["last_refresh_status"], "updated")
                     self.assertIsNone(status_after_ok["last_refresh_error"])
+                    self.assertNotIn("schedule_db_path", status_after_ok)
                     self.assertFalse(os.path.exists(snap1.data_dir))
+
+                    if not config.ENABLE_API_DOCS:
+                        self.assertEqual(client.get("/docs").status_code, 404)
+                        self.assertEqual(client.get("/redoc").status_code, 404)
+                        self.assertEqual(client.get("/openapi.json").status_code, 404)
         finally:
             import shutil
             shutil.rmtree(tmp_root, ignore_errors=True)

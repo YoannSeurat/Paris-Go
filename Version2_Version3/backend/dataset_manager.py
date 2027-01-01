@@ -264,7 +264,7 @@ class DatasetManager:
                 "source": active.source if active else None,
                 "loaded_at": active.loaded_at if active else None,
                 "gtfs_last_modified": active.gtfs_last_modified if active else None,
-                "schedule_db_path": active.schedule_db_path if active else None,
+                "schedule_db_ready": bool(active and active.schedule_db_path),
                 "active_requests": active._ref_count if active else 0,
                 "retired_versions_pending_cleanup": retired_pending,
                 "bundle_meta": dict(active.bundle_meta) if active and active.bundle_meta else None,
