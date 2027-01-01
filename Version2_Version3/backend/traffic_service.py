@@ -27,6 +27,14 @@ _cache_expires_at: float = 0.0
 _cache_lock = threading.Lock()
 
 
+def clear_cache() -> None:
+    """Invalide le cache des perturbations (utile après rafraîchissement GTFS)."""
+    global _cache_data, _cache_expires_at
+    with _cache_lock:
+        _cache_data = []
+        _cache_expires_at = 0.0
+
+
 # Phrases boilerplate SNCF/IDFM à supprimer des messages de perturbation
 _BOILERPLATE_PATTERNS: list[re.Pattern] = [
     # Conseils de préparation de trajet

@@ -25,7 +25,10 @@ from typing import Iterable
 from config import DATA_DIR, SCHEDULE_DB, SCHEDULE_DB_META
 
 _BUILD_LOCK = threading.Lock()
+_CONN_LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
+_CONNS_BY_PATH: dict[str, set[sqlite3.Connection]] = {}
+_THREAD_CONN_MAPS: dict[int, dict[str, sqlite3.Connection]] = {}
 _BATCH_SIZE = 50_000
 
 
@@ -45,11 +48,21 @@ def parse_gtfs_time_to_seconds(value: object) -> int | None:
     return hours * 3600 + minutes * 60 + seconds
 
 
-def is_schedule_db_valid(gtfs_last_modified: str | None) -> bool:
-    if not os.path.exists(SCHEDULE_DB) or not os.path.exists(SCHEDULE_DB_META):
+def is_schedule_db_valid(
+    gtfs_last_modified: str | None,
+    db_path: str | None = None,
+    meta_path: str | None = None,
+) -> bool:
+    target_db = db_path or SCHEDULE_DB
+    target_meta = meta_path or (
+        os.path.join(os.path.dirname(target_db), "schedule_db_meta.json")
+        if db_path
+        else SCHEDULE_DB_META
+    )
+    if not os.path.exists(target_db) or not os.path.exists(target_meta):
         return False
     try:
-        with open(SCHEDULE_DB_META, "r", encoding="utf-8") as fh:
+        with open(target_meta, "r", encoding="utf-8") as fh:
             meta = json.load(fh)
     except Exception:
         return False
@@ -58,24 +71,97 @@ def is_schedule_db_valid(gtfs_last_modified: str | None) -> bool:
     return meta.get("gtfs_last_modified") == gtfs_last_modified
 
 
-def _save_schedule_db_meta(gtfs_last_modified: str | None) -> None:
-    os.makedirs(DATA_DIR, exist_ok=True)
+def _save_schedule_db_meta(
+    gtfs_last_modified: str | None,
+    meta_path: str | None = None,
+) -> None:
+    target_meta = meta_path or SCHEDULE_DB_META
+    os.makedirs(os.path.dirname(target_meta) or DATA_DIR, exist_ok=True)
     meta = {
         "gtfs_last_modified": gtfs_last_modified,
         "built_at": datetime.now(timezone.utc).isoformat(),
     }
-    with open(SCHEDULE_DB_META, "w", encoding="utf-8") as fh:
+    tmp_meta = f"{target_meta}.tmp"
+    with open(tmp_meta, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
+    os.replace(tmp_meta, target_meta)
+
+
+def close_connections_for_path(db_path: str | None) -> int:
+    """
+    Ferme toutes les connexions SQLite en lecture ouvertes (tous threads confondus)
+    pour un fichier schedule.db donné. À appeler uniquement une fois que plus aucune
+    requête active ne référence cette version.
+    """
+    if not db_path:
+        return 0
+
+    with _CONN_LOCK:
+        conns_to_close = list(_CONNS_BY_PATH.pop(db_path, set()))
+        for thread_map in _THREAD_CONN_MAPS.values():
+            removed = thread_map.pop(db_path, None)
+            if removed is not None and removed not in conns_to_close:
+                conns_to_close.append(removed)
+
+    closed = 0
+    for conn in conns_to_close:
+        try:
+            conn.close()
+            closed += 1
+        except Exception:
+            pass
+    return closed
 
 
 def _close_thread_local_connection(db_path: str) -> None:
-    conns: dict[str, sqlite3.Connection] | None = getattr(_THREAD_LOCAL, "conns", None)
-    if conns and db_path in conns:
-        try:
-            conns[db_path].close()
-        except Exception:
-            pass
-        del conns[db_path]
+    close_connections_for_path(db_path)
+
+
+def validate_schedule_db(db_path: str) -> dict[str, int]:
+    """
+    Vérifie l'intégrité, le schéma et le contenu minimal d'un fichier schedule.db
+    avant de l'activer. Ferme systématiquement la connexion temporaire utilisée.
+    """
+    if not db_path or not os.path.exists(db_path):
+        raise ValueError(f"Base horaire SQLite introuvable : {db_path}")
+    if os.path.getsize(db_path) <= 0:
+        raise ValueError(f"Base horaire SQLite vide : {db_path}")
+
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        quick_check = conn.execute("PRAGMA quick_check").fetchone()
+        if not quick_check or str(quick_check[0]).lower() != "ok":
+            raise ValueError(f"Échec PRAGMA quick_check sur {db_path} : {quick_check}")
+
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        missing_tables = {"segments", "trip_stops"} - tables
+        if missing_tables:
+            raise ValueError(
+                f"Tables SQLite manquantes dans {db_path} : {', '.join(sorted(missing_tables))}"
+            )
+
+        seg_row = conn.execute("SELECT COUNT(*) FROM segments").fetchone()
+        segment_count = int(seg_row[0]) if seg_row else 0
+        if segment_count <= 0:
+            raise ValueError(f"Aucun passage horaire dans {db_path}")
+
+        svc_row = conn.execute("SELECT COUNT(DISTINCT service_id) FROM segments").fetchone()
+        service_count = int(svc_row[0]) if svc_row else 0
+        if service_count <= 0:
+            raise ValueError(f"Aucun service_id dans {db_path}")
+
+        return {
+            "segment_count": segment_count,
+            "service_count": service_count,
+        }
+    finally:
+        conn.close()
 
 
 def _get_read_connection(graph_data: dict) -> tuple[sqlite3.Connection, threading.Lock | None]:
@@ -91,6 +177,8 @@ def _get_read_connection(graph_data: dict) -> tuple[sqlite3.Connection, threadin
     if conns is None:
         conns = {}
         _THREAD_LOCAL.conns = conns
+        with _CONN_LOCK:
+            _THREAD_CONN_MAPS[threading.get_ident()] = conns
 
     conn = conns.get(db_path)
     if conn is None:
@@ -98,7 +186,9 @@ def _get_read_connection(graph_data: dict) -> tuple[sqlite3.Connection, threadin
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA cache_size = -2000")  # ~2 MiB max par connexion
         conn.execute("PRAGMA temp_store = FILE")
-        conns[db_path] = conn
+        with _CONN_LOCK:
+            conns[db_path] = conn
+            _CONNS_BY_PATH.setdefault(db_path, set()).add(conn)
 
     return conn, None
 
@@ -306,24 +396,43 @@ def _populate_connection(conn: sqlite3.Connection, trips_df, stop_times_df) -> i
 def build_disk_schedule_db(
     graph_data: dict,
     gtfs_last_modified: str | None = None,
+    db_path: str | None = None,
+    meta_path: str | None = None,
 ) -> str:
     """
-    Construit (ou réutilise) data/schedule.db sur disque et enregistre
+    Construit (ou réutilise) une base horaire SQLite sur disque et enregistre
     _schedule_db_path dans graph_data.
+
+    Si db_path n'est pas fourni et que graph_data["_schedule_db_path"] pointe
+    déjà vers un fichier existant (cas d'une version pré-construite versionnée),
+    ce chemin versionné est conservé sans revenir au chemin fixe data/schedule.db.
     """
     with _BUILD_LOCK:
-        if is_schedule_db_valid(gtfs_last_modified):
-            graph_data["_schedule_db_path"] = SCHEDULE_DB
+        existing_path = graph_data.get("_schedule_db_path")
+        if db_path is None and existing_path and os.path.exists(existing_path):
             graph_data.setdefault("_all_service_ids", load_all_service_ids(graph_data))
-            return SCHEDULE_DB
+            return existing_path
+
+        target_db = db_path or SCHEDULE_DB
+        target_meta = meta_path or (
+            os.path.join(os.path.dirname(target_db), "schedule_db_meta.json")
+            if db_path
+            else SCHEDULE_DB_META
+        )
+
+        if is_schedule_db_valid(gtfs_last_modified, db_path=target_db, meta_path=target_meta):
+            graph_data["_schedule_db_path"] = target_db
+            graph_data.setdefault("_all_service_ids", load_all_service_ids(graph_data))
+            return target_db
 
         trips_df = graph_data.get("trips")
         stop_times_df = graph_data.get("stop_times")
         if trips_df is None or stop_times_df is None or trips_df.empty or stop_times_df.empty:
             return ""
 
-        os.makedirs(DATA_DIR, exist_ok=True)
-        tmp_db = os.path.join(DATA_DIR, ".schedule.db.tmp")
+        target_dir = os.path.dirname(target_db) or DATA_DIR
+        os.makedirs(target_dir, exist_ok=True)
+        tmp_db = os.path.join(target_dir, f".{os.path.basename(target_db)}.tmp")
         if os.path.exists(tmp_db):
             os.unlink(tmp_db)
 
@@ -337,14 +446,14 @@ def build_disk_schedule_db(
             raise
         conn.close()
 
-        _close_thread_local_connection(SCHEDULE_DB)
-        os.replace(tmp_db, SCHEDULE_DB)
-        _save_schedule_db_meta(gtfs_last_modified)
-        graph_data["_schedule_db_path"] = SCHEDULE_DB
+        close_connections_for_path(target_db)
+        os.replace(tmp_db, target_db)
+        _save_schedule_db_meta(gtfs_last_modified, meta_path=target_meta)
+        graph_data["_schedule_db_path"] = target_db
         graph_data["_all_service_ids"] = load_all_service_ids(graph_data)
-        print(f"[SCHEDULE DB] Index SQLite écrit sur disque ({count} passages) -> {SCHEDULE_DB}")
+        print(f"[SCHEDULE DB] Index SQLite écrit sur disque ({count} passages) -> {target_db}")
         gc.collect()
-        return SCHEDULE_DB
+        return target_db
 
 
 def ensure_schedule_db(graph_data: dict) -> bool:

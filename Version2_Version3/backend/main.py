@@ -11,15 +11,22 @@ Modifications par rapport à la version précédente :
 import time
 START_TIME = time.perf_counter()
 
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+import asyncio
+import concurrent.futures
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta, timezone
+import gc
+import os
+import traceback
 from typing import Annotated
 
 import networkx as nx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-from bootstrap import build_metro_graph
+from bootstrap import build_metro_graph, load_initial_dataset, refresh_dataset
+import config
+from dataset_manager import DatasetManager, DatasetNotReadyError, DatasetSnapshot
 from gtfs_service import ensure_cache_dir
 from graph_builder import find_line_intersections, get_route_short_name
 import prim_cache
@@ -43,53 +50,167 @@ from schemas import (
     WalkLegOut,
     SimulatedJourneySummaryOut,
 )
-from schedule_db import release_heavy_graph_data
-from temporal_routing import warmup_schedule_index
 import traffic_service
 
 
 # ---------------------------------------------------------------------------
-# Lifespan : initialisation au démarrage
+# Activation & rafraîchissement des données GTFS
+# ---------------------------------------------------------------------------
+
+def _activate_snapshot(target_app: FastAPI, snapshot: DatasetSnapshot) -> DatasetSnapshot | None:
+    """Bascule atomiquement la version active et synchronise app.state."""
+    manager: DatasetManager = target_app.state.dataset_manager
+    previous = manager.activate(snapshot)
+    target_app.state.metro_graph = snapshot.metro_graph
+    target_app.state.metro_gtfs_last_modified = snapshot.gtfs_last_modified
+    target_app.state.graph_data = snapshot.graph_data
+    return previous
+
+
+def run_dataset_refresh(target_app: FastAPI) -> str:
+    """
+    Exécute un cycle complet de rafraîchissement (vérification GitHub,
+    téléchargement isolé, validation, basculement atomique).
+    En cas d'échec, l'ancienne version reste active et inchangée.
+    """
+    manager: DatasetManager = target_app.state.dataset_manager
+    if not manager.refresh_lock.acquire(blocking=False):
+        print("[REFRESH] Un rafraîchissement est déjà en cours — cycle ignoré.", flush=True)
+        return "busy"
+
+    started = time.perf_counter()
+    try:
+        manager.mark_refresh_started()
+        current = manager.get_active_snapshot()
+        old_version = current.version if current else "none"
+
+        status, new_snapshot, meta_update = refresh_dataset(current)
+
+        if status == "updated" and new_snapshot is not None:
+            _activate_snapshot(target_app, new_snapshot)
+            prim_cache.clear()
+            traffic_service.clear_cache()
+            target_app.state.init_status = "ready"
+            target_app.state.init_error = None
+            manager.mark_refresh_finished(status="updated", error=None, updated=True)
+            gc.collect()
+            elapsed = time.perf_counter() - started
+            print(
+                f"[REFRESH] Bascule réussie : {old_version} -> {new_snapshot.version} "
+                f"en {elapsed:.2f}s",
+                flush=True,
+            )
+            return "updated"
+
+        if meta_update and current is not None:
+            manager.update_active_bundle_meta(current.version, meta_update)
+
+        manager.mark_refresh_finished(status="up_to_date", error=None, updated=False)
+        return "up_to_date"
+    except Exception as exc:
+        manager.mark_refresh_finished(status="failed", error=str(exc), updated=False)
+        print(
+            f"[REFRESH] Échec du rafraîchissement ({exc}) — conservation de la version active.",
+            flush=True,
+        )
+        traceback.print_exc()
+        return "failed"
+    finally:
+        manager.refresh_lock.release()
+
+
+# ---------------------------------------------------------------------------
+# Lifespan : initialisation au démarrage + rafraîchissement quotidien
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    import asyncio
-    import concurrent.futures
-    import traceback
-
     app.state.init_status = "initializing"
     app.state.init_error = None
+    if getattr(app.state, "dataset_manager", None) is None:
+        app.state.dataset_manager = DatasetManager(
+            refresh_interval_seconds=config.GTFS_REFRESH_INTERVAL_SECONDS,
+            refresh_enabled=config.GTFS_REFRESH_ENABLED,
+        )
+
+    manager: DatasetManager = app.state.dataset_manager
+    stop_event = asyncio.Event()
 
     # Charger GTFS + graphe + index SQLite en arrière-plan pour qu'Uvicorn
     # ouvre immédiatement le port $PORT (requis par Render).
     def _initialize_backend():
-        try:
-            metro_graph, gtfs_last_modified, graph_data = build_metro_graph()
-            app.state.metro_graph = metro_graph
-            app.state.metro_gtfs_last_modified = gtfs_last_modified
-            app.state.graph_data = graph_data
-
-            warmup_schedule_index(graph_data, gtfs_last_modified=gtfs_last_modified)
-            release_heavy_graph_data(graph_data)
-            app.state.init_status = "ready"
-            elapsed = time.perf_counter() - START_TIME
-            print(f"[STARTUP] Backend entièrement chargé en {elapsed:.2f}s", flush=True)
-        except Exception as exc:
-            app.state.init_status = "error"
-            app.state.init_error = str(exc)
-            print(f"[STARTUP] Erreur lors de l'initialisation : {exc}", flush=True)
-            traceback.print_exc()
+        with manager.refresh_lock:
+            try:
+                snapshot = load_initial_dataset()
+                _activate_snapshot(app, snapshot)
+                app.state.init_status = "ready"
+                app.state.init_error = None
+                manager.mark_refresh_finished(status="ready", error=None, updated=True)
+                elapsed = time.perf_counter() - START_TIME
+                print(
+                    f"[STARTUP] Backend entièrement chargé en {elapsed:.2f}s "
+                    f"(version {snapshot.version})",
+                    flush=True,
+                )
+            except Exception as exc:
+                app.state.init_status = "error"
+                app.state.init_error = str(exc)
+                manager.mark_refresh_finished(status="failed", error=str(exc), updated=False)
+                print(f"[STARTUP] Erreur lors de l'initialisation : {exc}", flush=True)
+                traceback.print_exc()
 
     loop = asyncio.get_running_loop()
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="gtfs-refresh",
+    )
     loop.run_in_executor(executor, _initialize_backend)
 
-    yield
+    async def _daily_refresh_loop():
+        interval = config.GTFS_REFRESH_INTERVAL_SECONDS
+        print(
+            f"[REFRESH] Tâche de rafraîchissement automatique démarrée "
+            f"(intervalle : {interval}s).",
+            flush=True,
+        )
+        while not stop_event.is_set():
+            next_run = datetime.now(timezone.utc) + timedelta(seconds=interval)
+            manager.set_next_refresh_at(next_run)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
 
-    # Nettoyage optionnel au shutdown
-    executor.shutdown(wait=False)
-    prim_cache.clear()
+            if stop_event.is_set():
+                break
+
+            if getattr(app.state, "init_status", None) == "initializing":
+                continue
+
+            await loop.run_in_executor(executor, run_dataset_refresh, app)
+
+        manager.set_next_refresh_at(None)
+
+    refresh_task: asyncio.Task | None = None
+    if config.GTFS_REFRESH_ENABLED and config.GTFS_REFRESH_INTERVAL_SECONDS > 0:
+        refresh_task = asyncio.create_task(_daily_refresh_loop())
+
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if refresh_task is not None:
+            refresh_task.cancel()
+            try:
+                await refresh_task
+            except asyncio.CancelledError:
+                pass
+        executor.shutdown(wait=False)
+        prim_cache.clear()
+        traffic_service.clear_cache()
+        manager.cleanup_retired()
+        manager.close_all_connections()
 
 
 # ---------------------------------------------------------------------------
@@ -97,8 +218,6 @@ async def lifespan(app: FastAPI):
 # ---------------------------------------------------------------------------
 
 app = FastAPI(title="Paris Go", lifespan=lifespan)
-
-import os
 
 _default_cors_origins = [
     "http://localhost:5173",
@@ -121,6 +240,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.state.dataset_manager = DatasetManager(
+    refresh_interval_seconds=config.GTFS_REFRESH_INTERVAL_SECONDS,
+    refresh_enabled=config.GTFS_REFRESH_ENABLED,
+)
 app.state.metro_graph = None
 app.state.metro_gtfs_last_modified = None
 app.state.graph_data = None
@@ -130,8 +253,38 @@ app.state.graph_data = None
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _ensure_graph():
+@contextmanager
+def _acquire_dataset():
+    """
+    Acquiert de manière atomique et thread-safe la paire cohérente
+    (metro_graph, graph_data) active pour la durée de la requête.
+    """
+    manager: DatasetManager | None = getattr(app.state, "dataset_manager", None)
+    if manager is not None and manager.get_active_snapshot() is not None:
+        try:
+            with manager.acquire() as snapshot:
+                yield snapshot
+            return
+        except DatasetNotReadyError:
+            pass
+
     graph = getattr(app.state, "metro_graph", None)
+    if graph is None:
+        raise HTTPException(status_code=503, detail="Graphe métro non initialisé")
+    yield DatasetSnapshot(
+        version="manual",
+        metro_graph=graph,
+        graph_data=getattr(app.state, "graph_data", None) or {},
+        gtfs_last_modified=getattr(app.state, "metro_gtfs_last_modified", None),
+        source="manual",
+        cleanup_on_retire=False,
+    )
+
+
+def _ensure_graph():
+    manager: DatasetManager | None = getattr(app.state, "dataset_manager", None)
+    active = manager.get_active_snapshot() if manager is not None else None
+    graph = active.metro_graph if active is not None else getattr(app.state, "metro_graph", None)
     if graph is None:
         raise HTTPException(status_code=503, detail="Graphe métro non initialisé")
     return graph
@@ -156,11 +309,29 @@ def _parse_departure_time(departure_time: str | None) -> datetime:
 @app.get("/")
 @app.get("/health")
 def health_check():
+    manager: DatasetManager | None = getattr(app.state, "dataset_manager", None)
+    dataset_status = manager.get_status() if manager is not None else None
+    graph_ready = (
+        (manager is not None and manager.get_active_snapshot() is not None)
+        or getattr(app.state, "metro_graph", None) is not None
+    )
     return {
         "status": getattr(app.state, "init_status", "initializing"),
-        "graph_ready": getattr(app.state, "metro_graph", None) is not None,
+        "graph_ready": graph_ready,
         "error": getattr(app.state, "init_error", None),
+        "dataset": dataset_status,
     }
+
+
+@app.get(
+    "/api/data/status",
+    summary="État du jeu de données GTFS actif et du rafraîchissement automatique",
+)
+def get_dataset_status() -> dict:
+    manager: DatasetManager | None = getattr(app.state, "dataset_manager", None)
+    if manager is None:
+        return {"active_version": None}
+    return manager.get_status()
 
 
 @app.get(
@@ -168,20 +339,21 @@ def health_check():
     responses={503: {"description": "Graphe métro non initialisé"}},
 )
 def list_stations() -> list[StationNodeOut]:
-    graph = _ensure_graph()
-    return [
-        StationNodeOut(
-            node_id=node_id,
-            station_name=data["station_name"],
-            line_name=data["line_name"],
-            route_id=data["route_id"],
-            stop_id=data["stop_id"],
-            lat=data.get("lat"),
-            lon=data.get("lon"),
-            wheelchair_boarding=data.get("wheelchair_boarding", 0),
-        )
-        for node_id, data in graph.nodes(data=True)
-    ]
+    with _acquire_dataset() as dataset:
+        graph = dataset.metro_graph
+        return [
+            StationNodeOut(
+                node_id=node_id,
+                station_name=data["station_name"],
+                line_name=data["line_name"],
+                route_id=data["route_id"],
+                stop_id=data["stop_id"],
+                lat=data.get("lat"),
+                lon=data.get("lon"),
+                wheelchair_boarding=data.get("wheelchair_boarding", 0),
+            )
+            for node_id, data in graph.nodes(data=True)
+        ]
 
 
 @app.get(
@@ -189,22 +361,23 @@ def list_stations() -> list[StationNodeOut]:
     responses={503: {"description": "Graphe métro non initialisé"}},
 )
 def get_connectivity() -> ConnectivityResponse:
-    graph = _ensure_graph()
-    is_conn = nx.is_weakly_connected(graph) if graph.is_directed() else nx.is_connected(graph)
-    
-    # Calculer le nombre réel de lignes et de stations uniques
-    lines = {data.get("line_name") for _, data in graph.nodes(data=True) if data.get("line_name")}
-    stations = {data.get("physical_station") for _, data in graph.nodes(data=True) if data.get("physical_station")}
-    conn_comps = nx.number_weakly_connected_components(graph) if graph.is_directed() else nx.number_connected_components(graph)
-    
-    return ConnectivityResponse(
-        is_connected=is_conn,
-        node_count=graph.number_of_nodes(),
-        edge_count=graph.number_of_edges(),
-        line_count=len(lines),
-        station_count=len(stations),
-        connected_components=conn_comps,
-    )
+    with _acquire_dataset() as dataset:
+        graph = dataset.metro_graph
+        is_conn = nx.is_weakly_connected(graph) if graph.is_directed() else nx.is_connected(graph)
+
+        # Calculer le nombre réel de lignes et de stations uniques
+        lines = {data.get("line_name") for _, data in graph.nodes(data=True) if data.get("line_name")}
+        stations = {data.get("physical_station") for _, data in graph.nodes(data=True) if data.get("physical_station")}
+        conn_comps = nx.number_weakly_connected_components(graph) if graph.is_directed() else nx.number_connected_components(graph)
+
+        return ConnectivityResponse(
+            is_connected=is_conn,
+            node_count=graph.number_of_nodes(),
+            edge_count=graph.number_of_edges(),
+            line_count=len(lines),
+            station_count=len(stations),
+            connected_components=conn_comps,
+        )
 
 
 @app.get(
@@ -212,18 +385,19 @@ def get_connectivity() -> ConnectivityResponse:
     responses={503: {"description": "Graphe métro non initialisé"}},
 )
 def list_edges() -> list[EdgeOut]:
-    graph = _ensure_graph()
-    return [
-        EdgeOut(
-            from_node=u,
-            to_node=v,
-            weight=data.get("weight", 0),
-            edge_type=data.get("edge_type", "travel"),
-            line_name=data.get("line_name"),
-            destination=data.get("destination"),
-        )
-        for u, v, data in graph.edges(data=True)
-    ]
+    with _acquire_dataset() as dataset:
+        graph = dataset.metro_graph
+        return [
+            EdgeOut(
+                from_node=u,
+                to_node=v,
+                weight=data.get("weight", 0),
+                edge_type=data.get("edge_type", "travel"),
+                line_name=data.get("line_name"),
+                destination=data.get("destination"),
+            )
+            for u, v, data in graph.edges(data=True)
+        ]
 
 
 @app.get(
@@ -243,11 +417,11 @@ def get_realtime_departures(
     responses={503: {"description": "Graphe métro non initialisé"}},
 )
 def get_traffic_reports() -> list[TrafficReportOut]:
-    graph_data = getattr(app.state, "graph_data", None)
-    if graph_data is None:
-        raise HTTPException(status_code=503, detail="Données GTFS non chargées")
-    reports = traffic_service.get_traffic_reports(graph_data)
-    return [TrafficReportOut(**r) for r in reports]
+    with _acquire_dataset() as dataset:
+        if not dataset.graph_data:
+            raise HTTPException(status_code=503, detail="Données GTFS non chargées")
+        reports = traffic_service.get_traffic_reports(dataset.graph_data)
+        return [TrafficReportOut(**r) for r in reports]
 
 
 # ---------------------------------------------------------------------------
@@ -273,18 +447,16 @@ def get_route_options(
     Chaque option contient l'heure réelle de départ/arrivée, les attentes,
     les correspondances et la source des données (PRIM/GTFS/STATIC).
     """
-    graph = _ensure_graph()
-    graph_data = getattr(app.state, "graph_data", None)
     departure_dt = _parse_departure_time(departure_time)
-
-    return build_route_options_response(
-        graph,
-        source,
-        target,
-        max_options=max_options,
-        graph_data=graph_data,
-        departure_time=departure_dt,
-    )
+    with _acquire_dataset() as dataset:
+        return build_route_options_response(
+            dataset.metro_graph,
+            source,
+            target,
+            max_options=max_options,
+            graph_data=dataset.graph_data,
+            departure_time=departure_dt,
+        )
 
 
 @app.get(
@@ -310,18 +482,16 @@ def get_route(
     stations intermédiaires, données temps réel PRIM.
     Ne refait PAS Dijkstra — utilise l'index option_index.
     """
-    graph = _ensure_graph()
-    graph_data = getattr(app.state, "graph_data", None)
     departure_dt = _parse_departure_time(departure_time)
-
-    return build_route_response(
-        graph,
-        source,
-        target,
-        option_index=option_index,
-        graph_data=graph_data,
-        departure_time=departure_dt,
-    )
+    with _acquire_dataset() as dataset:
+        return build_route_response(
+            dataset.metro_graph,
+            source,
+            target,
+            option_index=option_index,
+            graph_data=dataset.graph_data,
+            departure_time=departure_dt,
+        )
 
 
 @app.get(
@@ -350,18 +520,16 @@ def refresh_route_endpoint(
     précédent n'entraîne pas de nouvel appel réseau vers PRIM.
     Le frontend doit appeler cet endpoint en polling (ex: setInterval 30s).
     """
-    graph = _ensure_graph()
-    graph_data = getattr(app.state, "graph_data", None)
     departure_dt = _parse_departure_time(departure_time)
-
-    return refresh_route(
-        graph,
-        source,
-        target,
-        option_index=option_index,
-        graph_data=graph_data,
-        departure_time=departure_dt,
-    )
+    with _acquire_dataset() as dataset:
+        return refresh_route(
+            dataset.metro_graph,
+            source,
+            target,
+            option_index=option_index,
+            graph_data=dataset.graph_data,
+            departure_time=departure_dt,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -580,18 +748,17 @@ def get_route_from_address(
       - Applique Dijkstra + simulation temporelle PRIM/GTFS
       - Ajoute une option 100% à pied si la distance le permet
     """
-    graph      = _ensure_graph()
-    graph_data = getattr(app.state, "graph_data", None)
-    dep_dt     = _parse_departure_time(departure_time)
+    dep_dt = _parse_departure_time(departure_time)
 
-    options = compute_address_route(
-        origin_address=origin,
-        destination_address=destination,
-        departure_time=dep_dt,
-        graph=graph,
-        graph_data=graph_data or {},
-        max_options=max_options,
-    )
+    with _acquire_dataset() as dataset:
+        options = compute_address_route(
+            origin_address=origin,
+            destination_address=destination,
+            departure_time=dep_dt,
+            graph=dataset.metro_graph,
+            graph_data=dataset.graph_data or {},
+            max_options=max_options,
+        )
 
     if not options:
         raise HTTPException(
