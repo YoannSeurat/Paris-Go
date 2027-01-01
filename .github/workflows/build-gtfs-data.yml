@@ -3,8 +3,8 @@ name: Build prebuilt GTFS data bundle
 on:
   workflow_dispatch:
   schedule:
-    # Rebuild every Sunday at 03:00 UTC to keep IDFM GTFS schedules fresh
-    - cron: "0 3 * * 0"
+    # Rebuild every day at 03:00 UTC to keep IDFM GTFS schedules fresh
+    - cron: "0 3 * * *"
 
 permissions:
   contents: write
@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+      uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
